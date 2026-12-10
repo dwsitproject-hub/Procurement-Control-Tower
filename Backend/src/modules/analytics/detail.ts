@@ -175,6 +175,15 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'requisitioner',   label: 'Requisitioner',          sql: 'requisitioner',       type: 'string', default: false, sortable: true },
   // Who keyed the documents (10 Dec 2026, feedback 03 Dec): the SAP user, and
   // the name from the SAP Users list where it is known.
+  // The procurement team's follow-up on the PR (11 Dec 2026): live, not versioned.
+  {
+    key: 'prFollowup', label: 'PR Follow-up', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT CASE _fu.status WHEN 'need_info' THEN 'Need Info' WHEN 'on_hold' THEN 'On hold' WHEN 'proceed' THEN 'Proceed' END FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no)`,
+  },
+  {
+    key: 'prBlanket', label: 'Blanket PR', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT CASE WHEN _fu.blanket THEN 'Blanket' END FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no)`,
+  },
   {
     key: 'prCreatedBy', label: 'PR Created By', expr: true, type: 'string', default: false, sortable: true,
     sql: `(SELECT (_c.created_by || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su WHERE _su.user_id = _c.created_by), ''), '')) FROM core.fact_pr_item _c WHERE _c.dataset_version_id = d.dataset_version_id AND _c.pr_no = d.pr_no AND _c.pr_item = d.pr_item)`,
@@ -436,6 +445,10 @@ export interface DetailFilters {
   paidState?: string;
   /** All / Procurement / Project (segment.ts, 10 Dec 2026). */
   segment?: string;
+  /** PR follow-up status: need_info, on_hold, proceed, none (11 Dec 2026). */
+  followup?: string[];
+  /** 'yes' = blanket PRs only, 'no' = the rest (11 Dec 2026). */
+  blanket?: string;
   excludeSto?: boolean;
   includeDeleted?: boolean;
   onlyOpen?: boolean;
@@ -452,7 +465,7 @@ export interface DetailFilters {
  */
 export const DETAIL_QUERY_PARAMS = [
   'status', 'matCat', 'spendCategory', 'matGroup', 'plant', 'company', 'purchOrg', 'purchGroup',
-  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'oiStage', 'q', 'ageBand', 'moneyState', 'paidState', 'segment', 'excludeSto', 'includeDeleted', 'onlyOpen',
+  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'oiStage', 'q', 'ageBand', 'moneyState', 'paidState', 'segment', 'followup', 'blanket', 'excludeSto', 'includeDeleted', 'onlyOpen',
   'onlyDirectPo', 'onlyReleaseExempt', 'sort', 'dir',
 ] as const;
 
@@ -600,6 +613,8 @@ export function parseDetailQuery(q: Record<string, unknown>): {
     moneyState: q['moneyState'] === undefined ? undefined : String(q['moneyState']),
     paidState: q['paidState'] === undefined ? undefined : String(q['paidState']),
     segment: q['segment'] === undefined ? undefined : String(q['segment']),
+    followup: list('followup'),
+    blanket: q['blanket'] === undefined ? undefined : String(q['blanket']),
     excludeSto: flag('excludeSto'),
     includeDeleted: flag('includeDeleted'),
     onlyOpen: flag('onlyOpen'),
@@ -798,6 +813,20 @@ function buildDetailWhere(
     const sg = parseSegment(filters.segment);
     if (sg !== null) where.push(segmentSql('detail', 'd.', sg));
   }
+  if (filters.followup && filters.followup.length > 0) {
+    const known = filters.followup.filter((x) => ['need_info', 'on_hold', 'proceed'].includes(x));
+    const ors: string[] = [];
+    if (known.length > 0) {
+      params.push(known);
+      ors.push(`EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.status = ANY($${params.length}))`);
+    }
+    if (filters.followup.includes('none')) {
+      ors.push(`NOT EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.status IS NOT NULL)`);
+    }
+    if (ors.length > 0) where.push(`(${ors.join(' OR ')})`);
+  }
+  if (filters.blanket === 'yes') where.push(`EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.blanket)`);
+  if (filters.blanket === 'no') where.push(`NOT EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.blanket)`);
   if (filters.paidState && PAID_STATE_SQL[filters.paidState]) {
     where.push(`(${PAID_STATE_SQL[filters.paidState]})`);
   }

@@ -427,11 +427,17 @@ const ZUSER: TemplateContract = {
     col('User', 'str', 'PK', 'userId'),
     col('First Name', 'str', 'OPT', 'firstName', 'blank for background-job users'),
     col('Last Name', 'str', 'REQ', 'lastName'),
+    // 11 Dec 2026: where a PR follow-up is emailed. Optional - a file without
+    // it still loads, and keeps the addresses already stored.
+    col('E-Mail Address', 'str', 'OPT', 'email', 'the user\'s email, for PR follow-ups'),
   ],
   aliases: [
     { field: 'userId', aliasNorm: 'username' },
     { field: 'userId', aliasNorm: 'userid' },
     { field: 'firstName', aliasNorm: 'name' },
+    { field: 'email', aliasNorm: 'email' },
+    { field: 'email', aliasNorm: 'emailaddress' },
+    { field: 'email', aliasNorm: 'mail' },
   ],
 };
 

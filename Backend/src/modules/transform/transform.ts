@@ -1557,6 +1557,7 @@ async function upsertReferenceData(client: pg.PoolClient, batchId: number): Prom
     const firsts: (string | null)[] = [];
     const lasts: (string | null)[] = [];
     const displays: string[] = [];
+    const emails: (string | null)[] = [];
     for (const r of zuser) {
       const userId = s(r.payload['userId']);
       if (userId === null || userId === '') continue;
@@ -1568,19 +1569,23 @@ async function upsertReferenceData(client: pg.PoolClient, batchId: number): Prom
       firsts.push(first);
       lasts.push(last);
       displays.push(display === '' ? userId : display);
+      const em = s(r.payload['email']);
+      emails.push(em !== null && em.includes('@') ? em.trim().toLowerCase() : null);
     }
     if (ids.length > 0) {
       await client.query(
-        `INSERT INTO core.dim_sap_user (client, user_id, first_name, last_name, display_name)
-         SELECT DISTINCT ON (cl, u) cl, u, f, l, dn
-           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                WITH ORDINALITY AS t(cl, u, f, l, dn, n)
+        `INSERT INTO core.dim_sap_user (client, user_id, first_name, last_name, display_name, email)
+         SELECT DISTINCT ON (cl, u) cl, u, f, l, dn, em
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+                WITH ORDINALITY AS t(cl, u, f, l, dn, em, n)
           ORDER BY cl, u, n DESC
          ON CONFLICT (client, user_id) DO UPDATE
            SET first_name   = EXCLUDED.first_name,
                last_name    = EXCLUDED.last_name,
-               display_name = EXCLUDED.display_name`,
-        [clients, ids, firsts, lasts, displays],
+               display_name = EXCLUDED.display_name,
+               -- A file without the column keeps the address already stored.
+               email        = COALESCE(EXCLUDED.email, core.dim_sap_user.email)`,
+        [clients, ids, firsts, lasts, displays, emails],
       );
     }
   }

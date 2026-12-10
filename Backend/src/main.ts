@@ -6,6 +6,7 @@
  * to every request is harder to diagnose than one that never came up.
  */
 
+import { startVendorReminderPoller } from './modules/notify/vendorReminders.js';
 import { warmDefaultView } from './modules/analytics/warm.js';
 import { startWatchdog, trackJob } from './modules/ops/watchdog.js';
 import express from 'express';
@@ -95,6 +96,8 @@ async function main(): Promise<void> {
   startDhmFxPoller((msg) => process.stdout.write(`${msg}\n`));
   // The Data Hub plant master, once a day (26 Nov 2026). No-op without DHM_*.
   startDhmPlantPoller((msg) => process.stdout.write(`${msg}\n`));
+  // Vendor delivery reminders (11 Dec 2026): checks hourly, sends only when switched on.
+  startVendorReminderPoller((msg) => process.stdout.write(`${msg}\n`));
   // The scheduled share ingest (settings in rule_config; off until enabled).
   startSharePoller((msg) => process.stdout.write(`${msg}\n`));
 

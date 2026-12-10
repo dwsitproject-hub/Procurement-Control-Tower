@@ -58,6 +58,16 @@ export const RULE_DEFAULTS: RuleSnapshot = {
   // 2026, feedback 09 Dec). The vendor pages used 7, the on-time KPI 0; one
   // rule now sets both.
   'delivery.late_tolerance_days': 7,
+  // PR follow-up (11 Dec 2026): email the PR creator when the procurement team
+  // sets Need Info or On hold. Needs the email in the SAP Users file.
+  'notify.pr_followup_emails': true,
+  // Vendor delivery reminders (11 Dec 2026). OFF until the procurement team is
+  // ready; Admin -> Notifications previews what would be sent.
+  'notify.vendor_reminder_enabled': false,
+  'notify.vendor_reminder_days': 7,
+  'notify.vendor_reminder_hour': 7,
+  'notify.vendor_reminder_max_per_run': 300,
+  'notify.vendor_reminder_max_data_age_days': 2,
   // Coupa poller (TECH_04 §3.4). Credentials are env-only, never here.
   'coupa.sync_enabled': false,
   'coupa.sync_interval_minutes': 10,

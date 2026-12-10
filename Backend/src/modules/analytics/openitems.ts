@@ -39,9 +39,9 @@
  */
 
 import { segmentSql } from './segment.js';
-import { query } from '../../db/client.js';
+import { query, queryOne } from '../../db/client.js';
 import {
-  DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeSql, type ScopeEntry,
+  DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeIsUnrestricted, scopeSql, type ScopeEntry,
 } from '../authz/scope.js';
 import {
   AGE_BANDS, AGE_LATE_DAYS, ageBandPredicateSql, ageLatePredicateSql,
@@ -215,6 +215,13 @@ export interface OpenItemsSummary {
   /** Distinct requisitions and orders behind the open lines (10 Dec 2026). */
   totalPrs: number;
   totalPos: number;
+  /**
+   * The outstanding PR lines (not approved, approved with no PO) by the
+   * procurement team's follow-up status, and how many are blanket PRs
+   * (11 Dec 2026).
+   */
+  prFollowup: { key: string; label: string; lines: number; prs: number }[];
+  prBlanket: { lines: number; prs: number };
   /** The filter for "every open line this page counts". */
   detailFilter: Record<string, string>;
   /**
@@ -453,6 +460,22 @@ export async function openItemsSummary(
         : { docs: n('pos'), docUnit: 'PO' as const }),
     };
   });
+  // The outstanding PRs by follow-up status (11 Dec 2026). Live: the status is
+  // app state, not part of the dataset.
+  const fuRows = await query<{ k: string; lines: number; prs: number; blanket_lines: number }>(
+    `SELECT COALESCE(f.status, 'none') AS k, count(*)::int AS lines, count(DISTINCT d.pr_no)::int AS prs,
+            count(*) FILTER (WHERE f.blanket)::int AS blanket_lines
+       FROM core.v_detail d LEFT JOIN app.pr_followup f ON f.pr_no = d.pr_no
+      WHERE ${w.sql} AND d.status IN ('Unapproved PR', 'PR Approved-No PO')
+      GROUP BY 1`,
+    w.params,
+  );
+  const blanketPrs = await queryOne<{ n: number }>(
+    `SELECT count(DISTINCT d.pr_no)::int AS n
+       FROM core.v_detail d JOIN app.pr_followup f ON f.pr_no = d.pr_no AND f.blanket
+      WHERE ${w.sql} AND d.status IN ('Unapproved PR', 'PR Approved-No PO')`,
+    w.params,
+  );
   // The page's documents, counted once across stages (a PR can sit in two).
   const [docTotals] = await query<{ prs: number; pos: number }>(
     `SELECT count(DISTINCT d.pr_no)::int AS prs, count(DISTINCT d.po_no)::int AS pos
@@ -605,7 +628,9 @@ export async function openItemsSummary(
    * coverage note is better than a fabricated one.
    */
   let coupaCoverage: CoupaCoverage | null = null;
-  try {
+  // A company-wide count: not shown to a reader whose data scope is part of
+  // the data (11 Dec 2026 - Open Items is open to plant-scoped Store users).
+  if (scopeIsUnrestricted(scope)) try {
     const [cov] = await query<Record<string, unknown>>(
       `SELECT count(*)::int AS unpaid,
               count(*) FILTER (WHERE EXISTS (
@@ -722,6 +747,16 @@ export async function openItemsSummary(
     totalPastSla: stages.reduce((a, s) => a + s.pastSla, 0),
     totalPrs: docTotals?.prs ?? 0,
     totalPos: docTotals?.pos ?? 0,
+    prFollowup: (['need_info', 'on_hold', 'proceed', 'none'] as const).map((k) => {
+      const r = fuRows.find((x) => x.k === k);
+      return {
+        key: k,
+        label: k === 'need_info' ? 'Need Info' : k === 'on_hold' ? 'On hold' : k === 'proceed' ? 'Proceed' : 'No status',
+        lines: r?.lines ?? 0,
+        prs: r?.prs ?? 0,
+      };
+    }),
+    prBlanket: { lines: fuRows.reduce((a, x) => a + x.blanket_lines, 0), prs: blanketPrs?.n ?? 0 },
     detailFilter: { status: ALL_STAGE_STATUSES },
     filterIgnored: w.ignored,
   };

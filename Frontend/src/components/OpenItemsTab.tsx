@@ -4,6 +4,7 @@ import { api, type Finding, type Kpi } from '../lib/api';
 import { formatKpi, formatNumber } from '../lib/format';
 import { DetailTable } from './DetailTable';
 import { DetailModal } from './DetailModal';
+import { PrFollowupModal } from './PrFollowupModal';
 import { FilterDropdown } from './FilterDropdown';
 import { Lbl, useLabelText } from '../lib/labels';
 
@@ -113,6 +114,9 @@ interface Summary {
   stages: StageRow[]; categories: CategoryRow[]; money: MoneyCards;
   totalOpen: number; totalPastSla: number;
   totalPrs?: number; totalPos?: number;
+  /** Outstanding PR lines by the procurement team's follow-up status (11 Dec 2026). */
+  prFollowup?: { key: string; label: string; lines: number; prs: number }[];
+  prBlanket?: { lines: number; prs: number };
   /** The filter for every open line this page counts. */
   detailFilter: Record<string, string>;
   /** Parts of the global filter this page could not apply. Usually empty. */
@@ -224,6 +228,23 @@ export function OpenItemsTab({
    * states, so the table's row count matches the number that was clicked
    * instead of approximating it.
    */
+  /**
+   * A PR follow-up opened from an email link (/open-items?pr=...), 11 Dec 2026.
+   * The parameter is dropped from the address once read, so a reload does not
+   * reopen it.
+   */
+  const [fuPr, setFuPr] = useState<string | null>(() => {
+    const p = new URLSearchParams(window.location.search).get('pr');
+    return p && /^[A-Za-z0-9_-]{1,30}$/.test(p) ? p : null;
+  });
+  const [fuTick, setFuTick] = useState(0);
+  useEffect(() => {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('pr')) {
+      u.searchParams.delete('pr');
+      window.history.replaceState(window.history.state, '', u.pathname + (u.search ? u.search : '') + u.hash);
+    }
+  }, []);
   const [focus, setFocus] = useState<
     { id: string; label: string; init: Record<string, string>; exact?: boolean } | null
   >(null);
@@ -310,7 +331,7 @@ export function OpenItemsTab({
       .then((d) => { if (!dead) setSum(d); })
       .catch((e: Error) => { if (!dead) { setSum(null); setErr(e.message); } });
     return () => { dead = true; };
-  }, [pageQuery, catFilterQuery]);
+  }, [pageQuery, catFilterQuery, fuTick]);
 
   const caveat = findings.find((f) => f.ruleId === 'V-B04');
 
@@ -374,6 +395,40 @@ export function OpenItemsTab({
                 </span>
               )}
             </p>
+            {/*
+              The outstanding PRs by the procurement team's follow-up status
+              (11 Dec 2026). Each figure opens its lines; a PR No opens its panel.
+            */}
+            {sum.prFollowup && (
+              <p className="oi-fu" aria-label="Outstanding PRs by follow-up status">
+                <span className="muted">Outstanding PRs by follow-up:</span>
+                {sum.prFollowup.map((f) => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    className={`oi-fu-chip fu-${f.key}`}
+                    title={`${formatNumber(f.lines)} PR lines (not approved, or approved with no PO) - click for the lines`}
+                    onClick={() => openRows(`Outstanding PRs: ${f.label}`, {
+                      status: 'Unapproved PR,PR Approved-No PO', followup: f.key,
+                    }, false, `fu-${f.key}-${fuTick}`)}
+                  >
+                    {f.label} <strong>{formatNumber(f.prs)}</strong>
+                  </button>
+                ))}
+                {sum.prBlanket && (
+                  <button
+                    type="button"
+                    className="oi-fu-chip fu-blanket"
+                    title={`${formatNumber(sum.prBlanket.lines)} PR lines on blanket PRs - click for the lines`}
+                    onClick={() => openRows('Outstanding PRs: Blanket', {
+                      status: 'Unapproved PR,PR Approved-No PO', blanket: 'yes',
+                    }, false, `fu-blanket-${fuTick}`)}
+                  >
+                    Blanket <strong>{formatNumber(sum.prBlanket.prs)}</strong>
+                  </button>
+                )}
+              </p>
+            )}
           </div>
           <span className="spacer" />
           <div className="oi-lens" role="group" aria-label="Reading as">
@@ -932,6 +987,9 @@ export function OpenItemsTab({
           // (26 Nov 2026), whichever of the card's figures opened them.
           extraColumns={focus.init['paidState'] === 'paid' ? ['dpAmount', 'dpDate'] : undefined}
         />
+      )}
+      {fuPr && (
+        <PrFollowupModal prNo={fuPr} onClose={() => setFuPr(null)} onChanged={() => setFuTick((t) => t + 1)} />
       )}
     </>
   );

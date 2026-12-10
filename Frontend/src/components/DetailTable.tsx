@@ -2,6 +2,7 @@ import { groupColumns } from '../lib/detailGroups';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, downloadFile } from '../lib/api';
 import { ScrollFrame } from './ScrollFrame';
+import { FOLLOWUP_STATUS_LABEL, PrFollowupModal } from './PrFollowupModal';
 import {
   FLAG_META, STATUS_PILL, agingClass, formatCell, formatNumber, moneyCellText, rowClass,
 } from '../lib/format';
@@ -186,6 +187,12 @@ export function DetailTable({
    */
   const [oiStage, setOiStage] = useState(init['oiStage'] ?? '');
   const [excludeSto, setExcludeSto] = useState(init['excludeSto'] === 'true');
+  /** PR follow-up status and blanket filters (11 Dec 2026). */
+  const [followup, setFollowup] = useState(init['followup'] ?? '');
+  const [blanket, setBlanket] = useState(init['blanket'] ?? '');
+  /** The PR whose follow-up panel is open, and a refetch after it changes. */
+  const [fuPr, setFuPr] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [onlyOpen, setOnlyOpen] = useState(init['onlyOpen'] === 'true');
   const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' } | null>(null);
@@ -259,6 +266,8 @@ export function DetailTable({
     if (paidState) q.set('paidState', paidState);
     if (oiStage) q.set('oiStage', oiStage);
     if (excludeSto) q.set('excludeSto', 'true');
+    if (followup) q.set('followup', followup);
+    if (blanket) q.set('blanket', blanket);
     if (includeDeleted) q.set('includeDeleted', 'true');
     if (onlyOpen) q.set('onlyOpen', 'true');
     if (sort) {
@@ -266,7 +275,7 @@ export function DetailTable({
       q.set('dir', sort.dir);
     }
     return q.toString();
-  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, oiStage, excludeSto, includeDeleted, onlyOpen, sort]);
+  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, followup, blanket, oiStage, excludeSto, includeDeleted, onlyOpen, sort]);
 
   const queryString = useMemo(
     () => `${filterQuery}${filterQuery ? '&' : ''}limit=${pageSize}&facets=true`,
@@ -276,7 +285,7 @@ export function DetailTable({
   // Any filter/sort/page-size change restarts at page 1.
   useEffect(() => {
     setPage(0);
-  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, oiStage, excludeSto, includeDeleted, onlyOpen, sort, pageSize]);
+  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, followup, blanket, oiStage, excludeSto, includeDeleted, onlyOpen, sort, pageSize]);
 
   useEffect(() => {
     let cancelled = false;
@@ -302,7 +311,7 @@ export function DetailTable({
     };
     // `visible` deliberately excluded: changing columns must not refetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryString, page]);
+  }, [queryString, page, reloadTick]);
 
   const persistLayout = useCallback((cols: string[]) => {
     if (!savedRef.current) return;
@@ -406,6 +415,8 @@ export function DetailTable({
     setAgeBand('');
     setOiStage('');
     setExcludeSto(false);
+    setFollowup('');
+    setBlanket('');
     setIncludeDeleted(false);
     setOnlyOpen(false);
   };
@@ -418,6 +429,8 @@ export function DetailTable({
     (paidState ? 1 : 0) +
     (oiStage ? 1 : 0) +
     (excludeSto ? 1 : 0) +
+    (followup ? 1 : 0) +
+    (blanket ? 1 : 0) +
     (includeDeleted ? 1 : 0) +
     (onlyOpen ? 1 : 0);
 
@@ -470,6 +483,32 @@ export function DetailTable({
             />
             Include deleted
           </label>
+          {/* PR follow-up (11 Dec 2026): the procurement team's status and blanket mark. */}
+          <select
+            className="ly-swap"
+            value={followup}
+            aria-label="PR follow-up status"
+            title="The procurement team's follow-up status on the PR"
+            onChange={(e) => setFollowup(e.target.value)}
+          >
+            <option value="">Follow-up: any</option>
+            <option value="need_info">Need Info</option>
+            <option value="on_hold">On hold</option>
+            <option value="proceed">Proceed</option>
+            <option value="need_info,on_hold">Need Info or On hold</option>
+            <option value="none">No status</option>
+          </select>
+          <select
+            className="ly-swap"
+            value={blanket}
+            aria-label="Blanket PR"
+            title="Blanket PRs, as marked by the procurement team"
+            onChange={(e) => setBlanket(e.target.value)}
+          >
+            <option value="">Blanket: any</option>
+            <option value="yes">Blanket PRs</option>
+            <option value="no">Not blanket</option>
+          </select>
           <span style={{ flex: 1 }} />
           {activeFilterCount > 0 && (
             <button className="dt-btn" onClick={clearFilters}>
@@ -525,6 +564,15 @@ export function DetailTable({
                 : 'invoiced in Coupa, not paid'}
             </strong>{' '}
             <button className="dt-btn" onClick={() => setMoneyState('')}>clear</button>
+          </p>
+        )}
+
+        {followup && (
+          <p className="note dt-agechip">
+            PR follow-up: <strong>
+              {followup.split(',').map((x) => (x === 'none' ? 'No status' : FOLLOWUP_STATUS_LABEL[x as keyof typeof FOLLOWUP_STATUS_LABEL] ?? x)).join(' or ')}
+            </strong>{' '}
+            <button className="dt-btn" onClick={() => setFollowup('')}>clear</button>
           </p>
         )}
 
@@ -702,6 +750,25 @@ export function DetailTable({
                     </td>
                     {shown.map((c) => {
                       const v = r[c.key];
+                      // PR No opens the PR's follow-up panel (11 Dec 2026).
+                      if (c.key === 'prNo' && v) {
+                        return (
+                          <td key={c.key}>
+                            <button
+                              type="button"
+                              className="dt-link"
+                              title="PR follow-up: status, blanket mark, comments"
+                              onClick={() => setFuPr(String(v))}
+                            >
+                              {String(v)}
+                            </button>
+                          </td>
+                        );
+                      }
+                      if (c.key === 'prFollowup' && v) {
+                        const cl = v === 'Need Info' ? 'fu-need' : v === 'On hold' ? 'fu-hold' : 'fu-ok';
+                        return <td key={c.key}><span className={`fu-pill ${cl}`}>{String(v)}</span></td>;
+                      }
                       // v1's status pill, colour-coded per lifecycle state.
                       if (c.key === 'status' && v) {
                         return (
@@ -825,6 +892,13 @@ export function DetailTable({
           </div>
         )}
       </div>
+      {fuPr && (
+        <PrFollowupModal
+          prNo={fuPr}
+          onClose={() => setFuPr(null)}
+          onChanged={() => setReloadTick((t) => t + 1)}
+        />
+      )}
     </>
   );
 }

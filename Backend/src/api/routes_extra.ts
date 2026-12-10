@@ -6,6 +6,11 @@
  * 9457, and nothing user-supplied reaches SQL as text.
  */
 
+import { FOLLOWUP_LABEL, getFollowup, parseFollowupStatus, setFollowup } from '../modules/followup/prFollowup.js';
+import { reminderCandidates, reminderSettings, runVendorReminders } from '../modules/notify/vendorReminders.js';
+import { allows, resolvePages } from '../modules/authz/pages.js';
+import { setRule } from '../modules/admin/rules.js';
+import type { Role } from '@pct/contracts';
 import { lateToleranceDays } from '../modules/analytics/latetolerance.js';
 import { clearResultCache, memo } from '../modules/analytics/cache.js';
 import { warmDefaultView } from '../modules/analytics/warm.js';
@@ -1258,6 +1263,159 @@ export function mountExtraRoutes(r: Router, h: RouteHelpers): void {
   }));
 
   // The Data Hub plant master (26 Nov 2026): status and Sync now.
+  // ── PR follow-up (11 Dec 2026) ─────────────────────────────────────────
+  //
+  // Open Items at 'edit' is the procurement team: status, blanket mark and
+  // comments. At 'view' a requester (BUH, Store) may read and comment. The PR
+  // must be within the reader's data scope.
+  const followupRights = async (ctx: { principal: { userId: string; roles: Role[] } }) => {
+    const pages = await resolvePages(ctx.principal.userId, ctx.principal.roles);
+    return { view: allows(pages, 'openitems', 'view'), edit: allows(pages, 'openitems', 'edit') };
+  };
+  const prNoOf = (v: unknown): string => {
+    const x = String(v ?? '').trim();
+    if (!/^[A-Za-z0-9_-]{1,30}$/.test(x)) throw new HttpProblem(400, 'invalid-parameter', 'PR number is not valid');
+    return x;
+  };
+
+  r.get('/api/v1/pr/:prNo/followup', role('viewer', async (req, res, ctx) => {
+    requireScope(ctx);
+    const rights = await followupRights(ctx);
+    if (!rights.view) throw new HttpProblem(403, 'forbidden', 'Open Items access is needed to see a PR follow-up');
+    const v = await version();
+    const f = await getFollowup(v.id, ctx.scope, prNoOf(req.params.prNo));
+    if (!f) throw new HttpProblem(404, 'not-found', 'This PR is not in the current data, or not in your data scope');
+    res.json({ ...f, canEdit: rights.edit, canComment: rights.view, labels: FOLLOWUP_LABEL });
+  }));
+
+  r.post('/api/v1/pr/:prNo/followup', role('viewer', async (req, res, ctx) => {
+    requireScope(ctx);
+    const rights = await followupRights(ctx);
+    if (!rights.view) throw new HttpProblem(403, 'forbidden', 'Open Items access is needed to comment on a PR');
+    const prNo = prNoOf(req.params.prNo);
+    const b = (req.body ?? {}) as { status?: unknown; blanket?: unknown; comment?: unknown };
+    const status = parseFollowupStatus(b.status);
+    if (b.status !== undefined && status === undefined) throw new HttpProblem(400, 'invalid-parameter', 'status must be need_info, on_hold, proceed or null');
+    const blanket = b.blanket === undefined ? undefined : b.blanket === true || b.blanket === 'true';
+    const comment = b.comment === undefined ? undefined : String(b.comment).slice(0, 4000);
+    if ((status !== undefined || blanket !== undefined) && !rights.edit) {
+      throw new HttpProblem(403, 'forbidden', 'Only the procurement team (Open Items: edit) can set a status or mark a blanket PR');
+    }
+    if (status === undefined && blanket === undefined && (comment ?? '').trim() === '') {
+      throw new HttpProblem(400, 'invalid-body', 'Nothing to change');
+    }
+    const v = await version();
+    if (!(await getFollowup(v.id, ctx.scope, prNo))) {
+      throw new HttpProblem(404, 'not-found', 'This PR is not in the current data, or not in your data scope');
+    }
+    const out = await setFollowup(v.id, prNo, { status, blanket, comment }, {
+      email: ctx.principal.email, side: rights.edit ? 'procurement' : 'requester',
+    });
+    await recordAudit({
+      action: 'pr.followup', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+      objectType: 'pr', objectId: prNo, outcome: 'success',
+      detail: { status, blanket, commented: Boolean(comment && comment.trim()), emailed: out.emailed }, ip: req.ip,
+    });
+    res.json({ ...(await getFollowup(v.id, ctx.scope, prNo)), canEdit: rights.edit, canComment: true, labels: FOLLOWUP_LABEL, emailed: out.emailed });
+  }));
+
+  // ── Vendor delivery reminders (11 Dec 2026) ─────────────────────────────
+  r.get('/api/v1/admin/vendor-reminders', role('steward', async (_req, res) => {
+    const st = await reminderSettings();
+    const c = await reminderCandidates(st.daysBefore);
+    // The groups that handle open PO lines, and any with a sender already set:
+    // the full list of purchasing groups is ~300 rows, most never on an open PO.
+    const cv = await currentVersion();
+    const contacts = await query(
+      `WITH open_pg AS (
+         SELECT pol.purch_group AS code, count(DISTINCT pol.po_no)::int AS open_pos
+           FROM core.fact_po_line pol
+          WHERE pol.dataset_version_id = $1 AND pol.status IN ('PO-No GR', 'Partially Delivered')
+            AND NOT pol.is_sto AND NOT pol.is_deleted AND pol.purch_group IS NOT NULL
+          GROUP BY 1
+       )
+       SELECT k.code,
+              (SELECT max(g.description) FROM core.dim_purch_group g WHERE g.code = k.code) AS description,
+              c.email, c.name, c.updated_by AS "updatedBy", c.updated_at AS "updatedAt",
+              COALESCE(o.open_pos, 0) AS "openPos"
+         FROM (SELECT code FROM open_pg UNION SELECT code FROM app.purch_group_contact) k
+         LEFT JOIN app.purch_group_contact c ON c.code = k.code
+         LEFT JOIN open_pg o ON o.code = k.code
+        ORDER BY COALESCE(o.open_pos, 0) DESC, k.code`,
+      [cv?.id ?? 0],
+    );
+    const runs = await query(
+      `SELECT id, run_at AS "runAt", trigger, candidates, sent, failed, skipped, note
+         FROM ops.vendor_reminder_run ORDER BY run_at DESC LIMIT 15`,
+    );
+    const recent = await query(
+      `SELECT po_no AS "poNo", po_item AS "poItem", delivery_date AS "deliveryDate", vendor_code AS "vendorCode",
+              to_email AS "to", from_email AS "from", status, reason, created_at AS "at"
+         FROM ops.vendor_reminder ORDER BY created_at DESC LIMIT 50`,
+    );
+    res.json({
+      settings: st, notifyEnabled: (await loadNotifyConfig()).enabled,
+      asOf: c.asOf, dataAgeDays: c.ageDays, today: c.today,
+      preview: c.pos.slice(0, 300), previewTotal: c.pos.length,
+      previewSendable: c.pos.filter((p2) => p2.skip === null).length,
+      contacts, runs, recent,
+    });
+  }));
+
+  r.put('/api/v1/admin/vendor-reminders/settings', role('admin', async (req, res, ctx) => {
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const today = new Date().toISOString().slice(0, 10);
+    const set = async (key: string, value: unknown) => {
+      await setRule(key, value, today, 'Admin → Notifications → Vendor reminders', ctx.principal.userId);
+    };
+    if (b['enabled'] !== undefined) await set('notify.vendor_reminder_enabled', b['enabled'] === true);
+    const n = (k: string, lo: number, hi: number) => {
+      const x = Number(b[k]);
+      if (!Number.isInteger(x) || x < lo || x > hi) throw new HttpProblem(400, 'invalid-parameter', `${k} must be a whole number ${lo}-${hi}`);
+      return x;
+    };
+    if (b['daysBefore'] !== undefined) await set('notify.vendor_reminder_days', n('daysBefore', 1, 60));
+    if (b['hour'] !== undefined) await set('notify.vendor_reminder_hour', n('hour', 0, 23));
+    if (b['maxPerRun'] !== undefined) await set('notify.vendor_reminder_max_per_run', n('maxPerRun', 1, 2000));
+    if (b['prFollowupEmails'] !== undefined) await set('notify.pr_followup_emails', b['prFollowupEmails'] === true);
+    await recordAudit({
+      action: 'admin.vendor_reminders.settings', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+      outcome: 'success', detail: b, ip: req.ip,
+    });
+    res.json({ settings: await reminderSettings() });
+  }));
+
+  r.put('/api/v1/admin/purch-group-contacts/:code', role('steward', async (req, res, ctx) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!/^[A-Za-z0-9_-]{1,10}$/.test(code)) throw new HttpProblem(400, 'invalid-parameter', 'Purchasing group code is not valid');
+    const b = (req.body ?? {}) as { email?: unknown; name?: unknown };
+    const email = String(b.email ?? '').trim();
+    if (email === '') {
+      await query(`DELETE FROM app.purch_group_contact WHERE code = $1`, [code]);
+    } else {
+      if (!isEmail(email)) throw new HttpProblem(400, 'invalid-parameter', 'That is not an email address');
+      await query(
+        `INSERT INTO app.purch_group_contact (code, email, name, updated_by, updated_at) VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (code) DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+        [code, email.toLowerCase(), b.name === undefined || b.name === '' ? null : String(b.name).slice(0, 120), ctx.principal.email],
+      );
+    }
+    await recordAudit({
+      action: 'admin.purch_group_contact', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+      objectType: 'purch_group', objectId: code, outcome: 'success', detail: { email: email || null }, ip: req.ip,
+    });
+    res.json({ ok: true });
+  }));
+
+  r.post('/api/v1/admin/vendor-reminders/run', role('admin', async (req, res, ctx) => {
+    const out = await runVendorReminders('manual');
+    await recordAudit({
+      action: 'admin.vendor_reminders.run', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+      outcome: out.outcome === 'ran' ? 'success' : 'failure', detail: { ...out }, ip: req.ip,
+    });
+    res.json(out);
+  }));
+
   r.get('/api/v1/admin/dhm/plant', role('steward', async (_req, res) => {
     res.json(await dhmPlantStatus());
   }));

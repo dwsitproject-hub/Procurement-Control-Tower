@@ -140,7 +140,9 @@ function pub(handler: (req: Request, res: Response) => Promise<void> | void) {
  * ARE scope-filtered and stay open.
  */
 const FULL_SCOPE_PREFIXES = [
-  '/api/v1/kpi', '/api/v1/chart', '/api/v1/filters', '/api/v1/exec/', '/api/v1/openitems/',
+  // Not /api/v1/openitems/ (11 Dec 2026): its summary is row-scoped like the
+  // Detail Table, so a plant-scoped Store user sees their own backlog.
+  '/api/v1/kpi', '/api/v1/chart', '/api/v1/filters', '/api/v1/exec/',
   '/api/v1/snapshot', '/api/v1/coupa/', '/api/v1/admin/fx', '/api/v1/entity/', '/api/v1/custom/',
   '/api/v1/master',
 ];
@@ -233,6 +235,30 @@ function role(min: Role, handler: (req: Request, res: Response, ctx: Ctx) => Pro
       next(e);
     }
   };
+}
+
+/**
+ * Analyst, OR a viewer whom the page matrix grants Open Items (11 Dec 2026).
+ *
+ * BUH and Store users sign in through the Hub with the viewer role, and are
+ * given Open Items in Admin -> Page Permission. The page reads the Open Items
+ * summary, the Detail rows it embeds, the card drills and the inline findings,
+ * all analyst routes - so without this the page would open and stay empty.
+ * Rows are scope-filtered as for everyone else.
+ */
+function analystOrOpenItems(handler: (req: Request, res: Response, ctx: Ctx) => Promise<void> | void) {
+  return role('viewer', async (req, res, ctx) => {
+    const rank = Math.max(...ctx.principal.roles.map((r) => ROLE_RANK[r] ?? 0), 0);
+    if (rank < ROLE_RANK.analyst
+        && !allows(await resolvePages(ctx.principal.userId, ctx.principal.roles), 'openitems', 'view')) {
+      await recordAudit({
+        action: 'authz.denied', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+        outcome: 'denied', detail: { required: 'analyst or openitems:view', path: req.path }, ip: req.ip,
+      });
+      throw new HttpProblem(403, 'insufficient-role', 'Requires analyst, or Open Items in your page access');
+    }
+    await handler(req, res, ctx);
+  });
 }
 
 /**
@@ -636,7 +662,7 @@ export function buildRouter(): Router {
     res.json({ versions: rows, retained: env.DATASET_VERSIONS_RETAINED });
   }));
 
-  r.get('/api/v1/dataset/:id/validation', role('analyst', async (req, res) => {
+  r.get('/api/v1/dataset/:id/validation', analystOrOpenItems(async (req, res) => {
     const id = Number(req.params.id);
     const v = await queryOne<{ batch_id: number }>(
       `SELECT batch_id FROM core.dataset_version WHERE id = $1`,
@@ -945,7 +971,7 @@ export function buildRouter(): Router {
 
   // ── drill ──
 
-  r.get('/api/v1/drill/:token', role('analyst', async (req, res, ctx) => {
+  r.get('/api/v1/drill/:token', analystOrOpenItems(async (req, res, ctx) => {
     const limit = qint(req.query.limit, 100, 1, 1000);
     const offset = qint(req.query.cursor, 0, 0, 1_000_000_000);
     try {
@@ -1124,7 +1150,7 @@ export function buildRouter(): Router {
 
   // ── detail table (v1 pg-dt, 41 columns) ──
 
-  r.get('/api/v1/detail/columns', role('analyst', async (_req, res) => {
+  r.get('/api/v1/detail/columns', analystOrOpenItems(async (_req, res) => {
     res.json({ columns: DETAIL_COLUMNS.map(({ sql: _s, ...rest }) => rest) });
   }));
 
@@ -1133,7 +1159,7 @@ export function buildRouter(): Router {
    * entity popups' PO lists ask for the Detail columns their reader added.
    * GET with no body returns the catalog; POST {grain, keys, cols} the values.
    */
-  r.get('/api/v1/detail/catalog', role('analyst', async (_req, res) => {
+  r.get('/api/v1/detail/catalog', analystOrOpenItems(async (_req, res) => {
     res.json({ columns: detailCatalog() });
   }));
 
@@ -1153,7 +1179,7 @@ export function buildRouter(): Router {
     res.json(await detailLookup(v.id, ctx.scope, grain, keys, cols));
   }));
 
-  r.get('/api/v1/detail', role('analyst', async (req, res, ctx) => {
+  r.get('/api/v1/detail', analystOrOpenItems(async (req, res, ctx) => {
     requireScope(ctx);
     const v = await currentVersion();
     if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');
@@ -1416,7 +1442,7 @@ export function buildRouter(): Router {
     });
   }));
 
-  r.get('/api/v1/openitems/summary', role('analyst', async (req, res, ctx) => {
+  r.get('/api/v1/openitems/summary', analystOrOpenItems(async (req, res, ctx) => {
     requireScope(ctx);
     const v = await currentVersion();
     if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');

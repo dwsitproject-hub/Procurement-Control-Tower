@@ -1157,6 +1157,55 @@ and runs at API start. Then:
    POTEMP.
 2. Admin → SAP Data Sync → **Rebuild** once, for the new charts and the on-time KPI's tolerance.
 
+### 10y. Release of 11 Dec 2026 — PR follow-up, blanket PRs, vendor reminders (switched off)
+
+**What changed:**
+- **PR follow-up.** A PR No in any Detail table opens the PR's follow-up panel.
+  - The procurement team (Open Items: **edit**) sets **Need Info / On hold / Proceed** and marks
+    **Blanket** PRs. Blanket and non-blanket PRs share one SAP document type.
+  - Requesters (Open Items: **view**) answer with comments. Every change, comment and email is kept as
+    the PR's history.
+  - These are flags only: no figure changes. They live in the app tables, not in a dataset, so they
+    survive every reload.
+- **Email to the PR creator** when the status becomes Need Info or On hold.
+  - The address comes from a new optional **E-Mail Address** column in the SAP Users file (ZUSER;
+    aliases Email / Mail).
+  - Until the file carries it, the panel says "no email on file" and records that in the history.
+  - It can be switched off in Admin → Vendor Reminders.
+  - The link in the email opens Open Items with the PR's panel.
+- **Open Items:**
+  - **"Outstanding PRs by follow-up"** shows Need Info / On hold / Proceed / No status / Blanket, as PR
+    counts. These are PR lines not approved, or approved with no PO. Each count opens its lines.
+  - Detail columns **PR Follow-up** and **Blanket PR**, and filters for both in the table toolbar.
+- **BUH and Store users can open Open Items.**
+  - Hub sign-ins get the *viewer* role, which until now could not read the Open Items figures or the
+    Detail rows. A viewer whose page access includes Open Items can now read them. They still cannot
+    export to Excel.
+  - The page also works for a **plant-scoped** user: it was full-data-only, but every figure on it is
+    row-scoped. The one company-wide count, Coupa's unpaid invoices, is hidden from them.
+  - Admin → Page Permission: give the BUH and Store job roles or departments **Open Items: view**.
+- **Admin → Vendor Reminders** (new). Delivery reminders to vendors, **built switched OFF**.
+  - When switched on, each open PO line (PO-No GR or Partially Delivered, not STO) is reminded once per
+    delivery date, **7 days** before it is due. Every day after 07:00 Jakarta, one email goes per PO to
+    the vendor's PO email in Coupa.
+  - It is sent as the purchasing group that handles the PO. Set the senders' emails in the panel.
+    Without one, the PO creator's email from the SAP Users file is used; with neither, the PO is skipped.
+    The desk is copied and receives the replies.
+  - **Guards:**
+    - nothing is sent when the published data is more than 2 days old;
+    - a line is reminded once per delivery date, enforced by a unique index;
+    - at most 300 POs per run.
+  - While it is off, the panel lists **exactly what would be sent**, with the reason for each skip.
+  - **Before switching it on:** set the senders, then check the mail server accepts them as From
+    addresses. The relay may only allow the system sender. The test email on Admin → Notifications shows
+    which server sends.
+
+**Deploy:** the usual §10 BE and FE updates.
+- **Migration 053** runs at API start. It creates `app.pr_followup`, `app.pr_followup_note`,
+  `app.purch_group_contact`, `ops.vendor_reminder` and `ops.vendor_reminder_run`, and adds
+  `core.dim_sap_user.email`.
+- No recompute is needed. The SAP Users email is read on the next load of that file.
+
 ## 11. Rollback
 
 **On the affected server:**

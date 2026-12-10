@@ -1,3 +1,4 @@
+import { VendorRemindersPanel } from './VendorRemindersPanel';
 import { useEffect, useState } from 'react';
 import { ApiError, api } from '../lib/api';
 import { DASH, formatNumber } from '../lib/format';
@@ -82,6 +83,7 @@ const ADMIN_SECTIONS = [
   { id: 'mapping', label: 'Column Mapping', icon: '🔧', adminOnly: false },
   { id: 'fx', label: 'FX Rates', icon: '💱', adminOnly: false },
   { id: 'notify', label: 'Notifications', icon: '📧', adminOnly: false },
+  { id: 'reminders', label: 'Vendor Reminders', icon: '📨', adminOnly: false },
   { id: 'rules', label: 'Rules', icon: '📐', adminOnly: true },
 ] as const;
 type AdminSection = (typeof ADMIN_SECTIONS)[number]['id'];
@@ -141,6 +143,7 @@ export function AdminTab({ isAdmin, canIngest, section, onSection }: {
       {active === 'mapping' && <MappingsPanel />}
       {active === 'fx' && <FxPanel />}
       {active === 'notify' && <NotifyTab isAdmin={isAdmin} />}
+      {active === 'reminders' && <VendorRemindersPanel isAdmin={isAdmin} />}
       {active === 'rules' && <RulesPanel />}
     </>
   );

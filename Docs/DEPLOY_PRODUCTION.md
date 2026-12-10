@@ -1206,6 +1206,26 @@ and runs at API start. Then:
   `core.dim_sap_user.email`.
 - No recompute is needed. The SAP Users email is read on the next load of that file.
 
+### 10z. Release of 11 Dec 2026 — good/bad colours, sticky filter bar, Open Items follows the toggle
+
+**What changed:**
+- **Green is good, red is bad** in every chart that compares two values.
+  - Delivered / not yet delivered on the Executive Summary (value by spend category, transaction size).
+  - Converted to PO / outstanding.
+  - On time / late: Vendor 360, and the PR delivery plan chart, where late runs from amber to dark red.
+  - Paid invoices, completed sourcing events, and the "Delivered" status.
+  - A total the good value is measured against (PO lines ordered, PR items raised, invoices) is neutral grey.
+- **The filter bar stays in view** under the top bar while a page scrolls, on every page.
+- **Open Items follows the filter bar's All / Open only / Complete (GR):**
+  - **Open only:** the open stages, as before.
+  - **Complete (GR):** a Completed (GR) card, the two after-delivery cards, completed lines by category, and the completed rows.
+  - **All:** both. The headline reads "N lines · X open · Y completed (GR)".
+  - Completed lines count as lines but in no age, SLA or "> 150 d" figure.
+  - The rows table's own Open / All switch is removed: the filter bar now decides.
+- **A card in "Where the backlog sits" filters everything below it:** the category table, the rows table, and the charts. A chart that cannot be narrowed to the picked stage is hidden, with a note.
+
+**Deploy:** the usual §10 BE and FE updates. No migration, no recompute.
+
 ## 11. Rollback
 
 **On the affected server:**

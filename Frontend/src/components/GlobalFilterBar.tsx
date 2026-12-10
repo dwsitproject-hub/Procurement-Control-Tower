@@ -194,7 +194,7 @@ export function GlobalFilterBar({
   const count = activeFilterCount(value);
 
   return (
-    <div className="gf-bar" ref={barRef}>
+    <div className="gf-bar gf-bar--global" ref={barRef}>
       <span className="gf-label">Filters</span>
 
       {/* v1's per-page Show toggle, global here: recomputes every KPI/chart live. */}

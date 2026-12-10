@@ -586,8 +586,8 @@ table.data th.dt-dragover { box-shadow: inset 3px 0 0 var(--accent); }
   -webkit-mask: radial-gradient(circle 34px at 50% 50%, transparent 98%, #000);
 }
 .otd-track { display: flex; overflow: hidden; }
-.otd-on { display: block; height: 100%; background: var(--good); }
-.otd-late { display: block; height: 100%; background: var(--crit); }
+.otd-on { display: block; height: 100%; background: var(--cmp-good); }
+.otd-late { display: block; height: 100%; background: var(--cmp-bad); }
 
 /* ── G4: layout editing ───────────────────────────────────────────── */
 
@@ -775,8 +775,8 @@ table.data th.dt-dragover { box-shadow: inset 3px 0 0 var(--accent); }
    figure the eye lands on, and colour-keyed to the segments rather than repeating
    the words in the legend. */
 .xs-bar-split { display: block; font-size: .62rem; color: var(--muted); }
-.xs-sp-closed { color: var(--accent); font-weight: 600; }
-.xs-sp-open { color: var(--warn); font-weight: 600; }
+.xs-sp-closed { color: var(--cmp-good); font-weight: 600; }
+.xs-sp-open { color: var(--cmp-bad); font-weight: 600; }
 
 /* Headline tile period split: YTD and the as-of month under the tile figure. */
 .xs-tile-periods {
@@ -960,8 +960,8 @@ span.xs-mc-num { pointer-events: none; }
   margin-bottom: .35rem; flex-wrap: wrap;
 }
 .xs-key { display: inline-block; width: .6rem; height: .6rem; border-radius: 2px; margin-right: .25rem; }
-.xs-key.xs-open { background: var(--warn); }
-.xs-key.xs-closed { background: var(--accent); }
+.xs-key.xs-open { background: var(--cmp-bad); }
+.xs-key.xs-closed { background: var(--cmp-good); }
 
 .xs-bar-track, .xs-band-track {
   display: flex; background: var(--border); border-radius: 3px; overflow: hidden;
@@ -970,8 +970,8 @@ span.xs-mc-num { pointer-events: none; }
 .xs-band-track { height: 100%; flex: 1; min-width: 0; }
 .xs-seg { border: 0; padding: 0; height: 100%; cursor: pointer; min-width: 2px; }
 .xs-seg:disabled { cursor: default; }
-.xs-seg.xs-open { background: var(--warn); }
-.xs-seg.xs-closed { background: var(--accent); }
+.xs-seg.xs-open { background: var(--cmp-bad); }
+.xs-seg.xs-closed { background: var(--cmp-good); }
 .xs-seg:hover:not(:disabled) { filter: brightness(1.15); }
 .xs-seg:focus-visible { outline: 2px solid var(--heading); outline-offset: -2px; }
 /* The rows are containers now, not buttons — the segments inside are the
@@ -2037,3 +2037,20 @@ button.tk-card:hover .tk-go { opacity: 1; transform: translateX(3px); }
 .vr-table { width: 100%; border-collapse: collapse; font-size: .75rem; }
 .vr-table th, .vr-table td { text-align: left; padding: .25rem .45rem; border-bottom: 1px solid var(--border); vertical-align: top; }
 .vr-table tr.vr-skip td { color: var(--muted); }
+
+/* Good vs bad in every two-value comparison (11 Dec 2026): green good, red bad,
+   the same pair on every theme. Chart.tsx carries them as CMP_GOOD / CMP_BAD. */
+:root { --cmp-good: #16A34A; --cmp-bad: #DC2626; }
+
+/* The global filter bar stays in view while the page scrolls (11 Dec 2026),
+   just under the sticky top bar. Above the page (and its dropdowns' level, so
+   its own panels open over the content), below the top bar and the modals. */
+.gf-bar.gf-bar--global {
+  position: sticky; top: calc(var(--topbar-h) + .4rem);
+  z-index: calc(var(--z-dropdown) + 1);
+}
+/* A jump to an anchor lands below the bar, not under it. */
+.content [id] { scroll-margin-top: calc(var(--topbar-h) + 6.5rem); }
+/* Completed (GR) card on Open Items, under All / Complete (GR) (11 Dec 2026). */
+.oi-stage.oi-stage--done { border-top: 3px solid var(--cmp-good); }
+.oi-tag.oi-tag--done { background: rgba(22, 163, 74, .14); color: var(--cmp-good); }

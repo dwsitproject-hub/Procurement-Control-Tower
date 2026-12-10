@@ -383,7 +383,7 @@ function cycleText(v: unknown): string {
 
 const MONTH_SERIES = [
   { key: 'events', label: 'Events created', color: '#2E75B6' },
-  { key: 'completed', label: 'Completed', color: '#0D9488' },
+  { key: 'completed', label: 'Completed', color: '#16A34A' },
 ];
 
 /**
@@ -1282,9 +1282,10 @@ function DpRowsModal({ req, currency = 'IDR', onClose }: {
   );
 }
 
+// Good vs bad (11 Dec 2026): paid green; the invoices it is measured against are the total.
 const INVOICE_SERIES = [
-  { key: 'invoices', label: 'Invoices', color: '#2E75B6' },
-  { key: 'paid', label: 'Paid', color: '#4CAF50' },
+  { key: 'invoices', label: 'Invoices', color: '#94A3B8' },
+  { key: 'paid', label: 'Paid', color: '#16A34A' },
 ];
 const PAYMENT_SERIES_IDR = [{ key: 'paid_idr', label: 'Paid (IDR)', color: '#0D9488', money: true, currency: 'IDR' }];
 const PAYMENT_SERIES_USD = [{ key: 'paid_usd', label: 'Paid (USD)', color: '#0D9488', money: true, currency: 'USD' }];

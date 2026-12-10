@@ -15,6 +15,17 @@ ChartJS.register(
   LinearScale, Tooltip, Legend,
 );
 
+/**
+ * Good vs bad (11 Dec 2026, requested): wherever a chart compares two values
+ * of which one is the good outcome - delivered / not yet, converted /
+ * outstanding, on time / late, paid - the good one is GREEN and the bad one
+ * RED, on every page. A total the two are measured against (PO lines ordered,
+ * PR items raised) is neutral grey: it is neither. One pair, read on light and
+ * dark themes alike; styles.css carries the same two as --cmp-good/--cmp-bad.
+ */
+export const CMP_GOOD = '#16A34A';
+export const CMP_BAD = '#DC2626';
+export const CMP_NEUTRAL = '#94A3B8';
 // Hub palette: brand red, amber, teal, blue, violet, orange - distinct hues, readable on light and dark.
 const PALETTE = ['#D23F35', '#F5A623', '#14B8A6', '#4A7FD4', '#8B5CF6', '#E8743A'];
 // v1 colours each priority bucket (Emergency red → Planned green).
@@ -76,7 +87,15 @@ export const CATEGORY_COLORS: Record<string, string> = {
   '15-30d': '#dc2626',
   '>30d': '#7f1d1d',
 };
-const BAR_COLORS: Record<string, string> = { ...PRIORITY_COLORS, ...CATEGORY_COLORS };
+/** GR against the PR delivery plan: on time green, late from amber to dark red. */
+const PLAN_COLORS: Record<string, string> = {
+  'On time or early': CMP_GOOD,
+  '1-7 d late': '#F59E0B',
+  '8-30 d late': '#EA580C',
+  '31-90 d late': CMP_BAD,
+  '> 90 d late': '#7F1D1D',
+};
+const BAR_COLORS: Record<string, string> = { ...PRIORITY_COLORS, ...CATEGORY_COLORS, ...PLAN_COLORS };
 
 /**
  * Colours pinned to a SERIES, for charts whose series mean something the
@@ -89,11 +108,23 @@ const BAR_COLORS: Record<string, string> = { ...PRIORITY_COLORS, ...CATEGORY_COL
  * blue converted, grey cancelled.
  */
 const SERIES_COLORS: Record<string, string> = {
+  // Good vs bad pairs (11 Dec 2026).
+  'Converted to PO': CMP_GOOD,
+  'Outstanding (No PO)': CMP_BAD,
+  'Lines with GR': CMP_GOOD,
+  'Open requisitions': CMP_BAD,
+  'PR items raised': CMP_NEUTRAL,
   'Newly raised': '#4CAF50',
   'Brought forward (still open)': '#ED7D31',
   'Outstanding (still open)': '#ED7D31',
   'Became PO': '#2E75B6',
   'Cancelled (by month raised)': '#94a3b8',
+};
+
+/** Series colours that hold on ONE chart only, where the label alone is ambiguous. */
+const CHART_SERIES_COLORS: Record<string, Record<string, string>> = {
+  // Ordered (the total) against received (the good part).
+  delivery_ordered_vs_received: { 'PO lines': CMP_NEUTRAL, 'Lines with GR': CMP_GOOD },
 };
 
 /**
@@ -163,7 +194,7 @@ function hatch(color: string): CanvasPattern | string {
 
 // v1's PR Status Distribution donut colours, keyed by status.
 const STATUS_COLORS: Record<string, string> = {
-  Delivered: '#4CAF50',
+  Delivered: CMP_GOOD,
   'Partially Delivered': '#0D9488',
   'PO-No GR': '#1d4ed8',
   'PR Approved-No PO': '#c2410c',
@@ -599,7 +630,7 @@ export function ChartPanel({
               ? data.buckets.map((b) => BAR_COLORS[b.label] ?? PALETTE[0]!)
               // A series that owns a colour keeps it whatever its position in
               // the legend; everything else keeps the rotation.
-              : SERIES_COLORS[s.label] ?? PALETTE[i % PALETTE.length],
+              : CHART_SERIES_COLORS[chartId]?.[s.label] ?? SERIES_COLORS[s.label] ?? PALETTE[i % PALETTE.length],
           borderRadius: 3,
         })),
       },

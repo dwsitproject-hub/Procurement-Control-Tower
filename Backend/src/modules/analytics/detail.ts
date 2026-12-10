@@ -775,8 +775,10 @@ function buildDetailWhere(
   }
   // prDocType / poDocType are FACETS (above), which applies them.
   if (filters.oiStage && filters.oiStage.length > 0) {
-    const OPEN = ['Unapproved PR', 'PR Approved-No PO', 'PO-Not Approved', 'HOLD PO', 'PO-No GR', 'Partially Delivered'];
-    const statuses = filters.oiStage.filter((x) => OPEN.includes(x));
+    // The open stages, and Completed (GR) since the page follows the filter
+    // bar's All / Open only / Complete (GR) toggle (11 Dec 2026).
+    const STAGES = ['Unapproved PR', 'PR Approved-No PO', 'PO-Not Approved', 'HOLD PO', 'PO-No GR', 'Partially Delivered', 'Delivered'];
+    const statuses = filters.oiStage.filter((x) => STAGES.includes(x));
     const ors: string[] = [];
     if (statuses.length > 0) {
       params.push(statuses);

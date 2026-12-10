@@ -12,6 +12,7 @@
 
 import { prSpendCategoryMatchSql } from '@pct/rules';
 import { parseVendorType, vendorTypePredicate, type VendorType } from './vendortype.js';
+import { parseSegment, segmentSql, type Segment } from './segment.js';
 
 export interface GlobalFilter {
   companyCode?: string[];
@@ -64,6 +65,8 @@ export interface GlobalFilter {
    * matches through its PO lines, a goods receipt through its PO line.
    */
   vendorType?: VendorType;
+  /** All / Procurement / Project (segment.ts, 10 Dec 2026). */
+  segment?: Segment;
 }
 
 /** The status set v1 (and the drill `open` filter) treat as open. */
@@ -83,6 +86,7 @@ export function isEmptyFilter(f: GlobalFilter): boolean {
     f.delivered === undefined &&
     (f.managedBy?.length ?? 0) === 0 &&
     f.vendorType === undefined &&
+    f.segment === undefined &&
     f.scope === undefined
   );
 }
@@ -322,6 +326,12 @@ export function buildFilterClause(
     }
   }
 
+  if (f.segment !== undefined) {
+    // Every grain resolves it (segment.ts); no parameter - the org list is a
+    // rule read in SQL, and the segment a validated keyword.
+    parts.push(segmentSql(kind, alias, f.segment));
+  }
+
   if (f.delivered !== undefined) {
     // Written as an explicit comparison rather than parameterised: the value is a
     // boolean the parser already validated, so there is nothing user-supplied to
@@ -463,6 +473,9 @@ export function mergeIntoPredicate(
   if (f.vendorType !== undefined) {
     filters['vendorType'] = f.vendorType;
   }
+  if (f.segment !== undefined) {
+    filters['segment'] = f.segment;
+  }
   if (f.delivered !== undefined) {
     // A DISTINCT key from the `delivered` a chart series sets for itself:
     // `filters` is an object, so reusing the key would overwrite the spec's
@@ -500,6 +513,7 @@ export function parseGlobalFilter(q: Record<string, unknown>): GlobalFilter {
     delivered: rawLifecycle === 'closed' ? true : rawLifecycle === 'open' ? false : undefined,
     managedBy: list('managedBy'),
     vendorType: parseVendorType(q['vendorType']) ?? undefined,
+    segment: parseSegment(q['segment']) ?? undefined,
   };
 }
 
@@ -517,5 +531,6 @@ export function describeFilter(f: GlobalFilter): Record<string, unknown> {
   if (f.delivered !== undefined) out['lifecycle'] = f.delivered ? 'closed' : 'open';
   if (f.managedBy?.length) out['managedBy'] = f.managedBy;
   if (f.vendorType) out['vendorType'] = f.vendorType;
+  if (f.segment) out['segment'] = f.segment;
   return out;
 }

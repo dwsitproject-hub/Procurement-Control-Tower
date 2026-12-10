@@ -222,7 +222,7 @@ const TAB_CHARTS: Record<Tab, string[]> = {
   openitems: ['aging_severity_by_stage', 'aging_bands', 'open_by_priority', 'unapproved_by_category', 'unreleased_aging_buckets'],
   pr: [
     'pr_by_month', 'items_by_category', 'pr_approval_by_priority',
-    'pr_approval_distribution', 'monthly_pr_no_po', 'pr_by_plant', 'wbs_by_plant',
+    'pr_approval_distribution', 'pr_plan_vs_gr', 'monthly_pr_no_po', 'pr_by_plant', 'wbs_by_plant',
     // v1's Outstanding-PR family + demand shape and first-layer aging (7 Aug 2026).
     'pr_items_by_area', 'pr_outstanding_by_company', 'pr_outstanding_by_porg',
     'pr_outstanding_by_pgrp', 'pr_layer1_aging_by_priority',
@@ -233,7 +233,7 @@ const TAB_CHARTS: Record<Tab, string[]> = {
     'sourcing_by_priority', 'po_approval_by_priority', 'po_approval_distribution',
     'sourcing_by_category', 'commitment_aging',
     // v1's value-bracket and buyer-desk family (7 Aug 2026).
-    'po_bracket_value', 'po_bracket_count', 'po_issued_by', 'po_items_by_pgrp',
+    'po_bracket_value', 'po_bracket_count', 'po_issued_by', 'po_by_creator', 'po_items_by_pgrp',
     'po_count_by_category',
   ],
   delivery: [

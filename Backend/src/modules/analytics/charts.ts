@@ -214,6 +214,10 @@ export const CHART_META: ChartMeta[] = [
   { chartId: 'pr_approval_by_priority',  title: 'PR approval by priority',          tab: 'pr',        grain: 'pr_item', unit: 'days' },
   { chartId: 'pr_by_plant',              title: 'PR items by plant',                tab: 'pr',        grain: 'pr_item', unit: 'count' },
   { chartId: 'pr_approval_distribution', title: 'PR approval distribution',         tab: 'pr',        grain: 'pr_item', unit: 'count' },
+  { chartId: 'pr_plan_vs_gr', title: 'GR against the PR delivery plan', tab: 'pr', grain: 'po_line', unit: 'count',
+    notes: ['Received PO lines of a requisition, by how late the goods receipt was against the delivery date on the PR',
+      'SAP copies the PR release date into the delivery date unless the requester sets one - only a few percent of PR items carry their own - so "late" here mostly means received after the PR was released; read with that in mind',
+      'PR date to GR is the E2E column of the Detail table and the End-to-end card on Delivery'] },
   { chartId: 'monthly_pr_no_po',         title: 'Monthly PR with no PO',            tab: 'pr',        grain: 'pr_item', unit: 'count' },
   { chartId: 'items_by_category',        title: 'Item Category by Amount Spend',    tab: 'pr',        grain: 'po_line', unit: 'usd', notes: ['Committed net order value, highest spend first', 'Spend category from the business mapping file — the same dimension the Executive Summary uses', 'STO and deleted lines excluded'] },
   { chartId: 'sourcing_by_priority',     title: 'Sourcing lead time by priority',   tab: 'po',        grain: 'po_line', unit: 'days', notes: ['STO lines excluded'] },
@@ -249,6 +253,7 @@ export const CHART_META: ChartMeta[] = [
   { chartId: 'po_bracket_value',      title: 'Bracket PO — Value of PO',   tab: 'po', grain: 'po_line', unit: 'idr', notes: ['Bracketed on the PO DOCUMENT total', 'IDR document-currency lines only', 'JT = juta / million IDR', 'Bars are billions of IDR; the drill opens the lines'] },
   { chartId: 'po_bracket_count',      title: 'Bracket PO — # of PO',       tab: 'po', grain: 'po_line', unit: 'count', notes: ['Bracketed on the PO DOCUMENT total', 'IDR document-currency lines only', 'Counts documents — the drill opens their lines'] },
   { chartId: 'po_issued_by',          title: 'PO Issued By',               tab: 'po', grain: 'po_line', unit: 'count', notes: ['HO vs site UNIT, from the purchasing-group master', 'Counts documents — the drill opens their lines'] },
+  { chartId: 'po_by_creator',         title: '# of PO per Purchasing PIC',  tab: 'po', grain: 'po_line', unit: 'count', notes: ['PIC = the SAP user who created the PO, named from the SAP Users list', 'Documents - a PO counts once however many lines it has; the drill opens its lines', 'Top 25; STO and deleted lines excluded'] },
   { chartId: 'po_items_by_pgrp',      title: '# of PO Item Per PIC',       tab: 'po', grain: 'po_line', unit: 'count', notes: ['PIC = the buyer desk (SAP purchasing group)', 'STO and deleted lines excluded'] },
   { chartId: 'po_count_by_category',  title: '# of PO Per Spend Category', tab: 'po', grain: 'po_line', unit: 'count', notes: ['Line items and distinct documents side by side', 'STO and deleted lines excluded', 'Spend category — the same dimension the Executive Summary uses'] },
 ];

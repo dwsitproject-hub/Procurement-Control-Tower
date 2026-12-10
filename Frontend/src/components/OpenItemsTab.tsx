@@ -1,3 +1,4 @@
+import { AGE_BAND_COLORS, AGE_BAND_ORDER } from '../lib/ageBandColors';
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { api, type Finding, type Kpi } from '../lib/api';
 import { formatKpi, formatNumber } from '../lib/format';
@@ -55,9 +56,10 @@ const ChartPanel = lazy(() => import('./Chart').then((m) => ({ default: m.ChartP
  * kept its own copy would eventually draw a bar labelled one way and filtered
  * another.
  */
-const BAND_COLORS = [
-  'var(--good)', 'var(--accent)', 'var(--warn)', 'var(--orange)', 'var(--crit)', 'var(--oi-late)',
-];
+// The colours of the requisition flow chart and the Executive Summary's
+// outstanding-PR chart (10 Dec 2026, feedback 09 Dec): one band, one colour,
+// on every page. AGE_BANDS order, youngest first.
+const BAND_COLORS = AGE_BAND_ORDER.map((b) => AGE_BAND_COLORS[b.key]!);
 /**
  * The filter value for each band, positionally aligned with the labels above.
  *
@@ -74,11 +76,16 @@ interface StageRow {
   prioUnset: number; standardLabels: string[];
   /** The detail filter that reproduces this card's own population. */
   detailFilter: Record<string, string>;
+  /** Distinct documents behind the lines (10 Dec 2026). */
+  docs?: number;
+  docUnit?: 'PR' | 'PO';
 }
+interface StageAging { key: string; label: string; lines: number; avgDays: number | null; statuses: string }
 interface CategoryRow {
   desk: string; label: string; open: number; overLate: number;
   oldest: number | null; bands: number[];
   detailFilter: Record<string, string>;
+  stageAging?: StageAging[];
 }
 interface MoneyCard extends StageRow {
   valueIdr: number | null;
@@ -105,6 +112,7 @@ interface Summary {
   bands: { key: string; label: string }[];
   stages: StageRow[]; categories: CategoryRow[]; money: MoneyCards;
   totalOpen: number; totalPastSla: number;
+  totalPrs?: number; totalPos?: number;
   /** The filter for every open line this page counts. */
   detailFilter: Record<string, string>;
   /** Parts of the global filter this page could not apply. Usually empty. */
@@ -198,6 +206,11 @@ export function OpenItemsTab({
   const [showCharts, setShowCharts] = useState(false);
   /** Plant / PR Type / PO Type, for the backlog-by-category table only. */
   const [catFilter, setCatFilter] = useState<CatFilter>(NO_CAT_FILTER);
+  /**
+   * The rows table: open items only (the default), or every line including
+   * closed ones (10 Dec 2026, feedback 09 Dec).
+   */
+  const [tableAll, setTableAll] = useState(false);
 
   /**
    * What the reader last clicked, and the filter that reproduces it.
@@ -315,6 +328,8 @@ export function OpenItemsTab({
   }, [sum]);
 
   const deskRow = sum?.categories.find((d) => d.desk === desk) ?? null;
+  /** The backlog table's own total, for its % of open column. */
+  const catTotal = sum ? sum.categories.reduce((a, d) => a + d.open, 0) : 0;
   const pctPast = sum && sum.totalOpen > 0 ? Math.round((sum.totalPastSla / sum.totalOpen) * 100) : 0;
 
   if (err) {
@@ -352,6 +367,12 @@ export function OpenItemsTab({
                 {formatNumber(sum.totalOpen)}
               </button>{' '}
               <span>total open PR PO Lines{desk ? ` in ${desk}` : ''}</span>
+              {/* The documents behind them (10 Dec 2026). */}
+              {sum.totalPrs !== undefined && (
+                <span className="oi-docs">
+                  {' '}· {formatNumber(sum.totalPrs)} PRs · {formatNumber(sum.totalPos ?? 0)} POs
+                </span>
+              )}
             </p>
           </div>
           <span className="spacer" />
@@ -495,13 +516,34 @@ export function OpenItemsTab({
             const isBottleneck = bottleneck?.key === s.key && s.pastSla > 0;
             // Marked while its rows are the ones on screen. A filtered table two
             // screens below an unmarked card reads as if nothing was clicked.
-            const isOn = focus?.id.startsWith(`stage:${s.key}`) ?? false;
+            // The card's value in the backlog table's Stages filter: a click on
+            // the card's name narrows the table below to it (10 Dec 2026).
+            const stageValue = after ? s.key : (s.detailFilter['status'] ?? '');
+            const isPicked = catFilter.stage.includes(stageValue);
+            const isOn = isPicked || (focus?.id.startsWith(`stage:${s.key}`) ?? false);
             return (
               <div
                 key={s.key}
                 className={`oi-stage${isBottleneck ? ' oi-stage--hot' : ''}${isOn ? ' oi-stage--on' : ''}${after ? ' oi-stage--after' : ''}`}
               >
-                <div className="oi-stage-h">
+                <div
+                  className="oi-stage-h oi-stage-pick"
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isPicked}
+                  title={isPicked ? 'Click to stop filtering the backlog table below by this stage'
+                    : 'Click to filter the backlog table below to this stage'}
+                  onClick={() => setCatFilter((cur) => ({
+                    ...cur, stage: cur.stage.includes(stageValue) ? cur.stage.filter((x) => x !== stageValue) : [...cur.stage, stageValue],
+                  }))}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    e.preventDefault();
+                    setCatFilter((cur) => ({
+                      ...cur, stage: cur.stage.includes(stageValue) ? cur.stage.filter((x) => x !== stageValue) : [...cur.stage, stageValue],
+                    }));
+                  }}
+                >
                   <span className="oi-stage-name"><Lbl k={`oi-stage:${s.key}`}>{s.name}</Lbl></span>
                   {isBottleneck && <span className="oi-tag">Bottleneck</span>}
                   {after && <span className="oi-tag oi-tag--after">after delivery</span>}
@@ -528,6 +570,10 @@ export function OpenItemsTab({
                         : ''}
                   </span>
                 </p>
+                {/* Lines, and the documents behind them (10 Dec 2026). */}
+                {s.docs !== undefined && s.count > 0 && (
+                  <p className="oi-docs">{formatNumber(s.docs)} {s.docUnit}{s.docs === 1 ? '' : 's'}</p>
+                )}
                 {showPipelineFull && (
                   <>
                     <p className="oi-stage-sub">{s.sub}</p>
@@ -626,7 +672,9 @@ export function OpenItemsTab({
           </h3>
           <p className="note" style={{ marginTop: 0 }}>
             Grouped by what is being bought rather than by who files it. Requisition and order
-            stages are counted together, because a category&apos;s open work is both.
+            stages are counted together, because a category&apos;s open work is both. Each stage
+            column gives its open lines and their <strong>average age</strong>; click a card above
+            to narrow this table to that stage.
           </p>
           {/* This table's own filters (7 Oct 2026), drawn like the page
               header's (19 Oct 2026): several values per filter, combined
@@ -668,6 +716,11 @@ export function OpenItemsTab({
                       over right-aligned figures leaves the label floating away
                       from its own column. */}
                   <th className="oi-c">Open</th>
+                  <th className="oi-c" title="Share of the open lines in this table">% of open</th>
+                  {/* Per-stage aging (10 Dec 2026): lines, and their average age. */}
+                  {(sum.categories[0]?.stageAging ?? []).map((g) => (
+                    <th key={g.key} className="oi-c" title={`Open lines at ${g.label}, and their average age`}>{g.label}</th>
+                  ))}
                   <th className="oi-c">&gt; {sum.lateDays} d</th>
                   <th className="oi-c">Oldest</th>
                 </tr>
@@ -675,7 +728,7 @@ export function OpenItemsTab({
               <tbody>
                 {sum.categories.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="muted">
+                    <td colSpan={11} className="muted">
                       No open lines match these table filters
                       {catFilterQuery !== '' ? ' — try removing one' : ''}.
                     </td>
@@ -710,6 +763,32 @@ export function OpenItemsTab({
                         {formatNumber(d.open)}
                       </button>
                     </td>
+                    <td className="oi-c muted">
+                      {catTotal > 0 ? `${((d.open / catTotal) * 100).toFixed(1)}%` : '—'}
+                    </td>
+                    {(d.stageAging ?? []).map((g) => (
+                      <td key={g.key} className="oi-c">
+                        {g.lines === 0 ? <span className="muted">—</span> : (
+                          <button
+                            type="button"
+                            className="oi-num oi-num--sm"
+                            disabled={Object.keys(d.detailFilter).length === 0}
+                            title={`Show the ${formatNumber(g.lines)} ${d.desk} lines at ${g.label}`}
+                            onClick={() => openRows(
+                              `${d.desk} · ${g.label}`,
+                              { ...Object.fromEntries(Object.entries(d.detailFilter).filter(([k2]) => k2 !== 'oiStage')), status: g.statuses },
+                              false,
+                              `cat:${d.desk}:sg:${g.key}`,
+                            )}
+                          >
+                            {formatNumber(g.lines)}
+                            <span className="oi-sg-age" style={{ color: g.avgDays === null ? undefined : ageColor(g.avgDays) }}>
+                              {g.avgDays === null ? '' : ` · ${formatNumber(g.avgDays)} d`}
+                            </span>
+                          </button>
+                        )}
+                      </td>
+                    ))}
                     <td className="oi-c">
                       <button
                         type="button"
@@ -789,6 +868,13 @@ export function OpenItemsTab({
       {/* ── the rows ───────────────────────────────────────────────── */}
       {showTable ? (
         <div id="oi-rows" style={{ marginTop: '1rem' }}>
+          {/* Open items by default; All shows every line, closed ones too
+              (10 Dec 2026, feedback 09 Dec). */}
+          <div className="gf-scope oi-table-scope" role="group" aria-label="Rows shown">
+            <span className="gf-label">Show</span>
+            <button type="button" className="gf-seg" aria-pressed={!tableAll} onClick={() => setTableAll(false)}>Open items</button>
+            <button type="button" className="gf-seg" aria-pressed={tableAll} onClick={() => setTableAll(true)}>All (incl. closed)</button>
+          </div>
           <DetailTable
             /*
               The key carries the focus, so a click REMOUNTS the table with the
@@ -796,7 +882,7 @@ export function OpenItemsTab({
               state — changing the prop alone would leave the old filter in
               place and the click would appear to do nothing.
             */
-            key={`openitems-detail-${lens === 'buyer' ? desk || 'all' : 'all'}`}
+            key={`openitems-detail-${lens === 'buyer' ? desk || 'all' : 'all'}-${tableAll ? 'every' : 'open'}`}
             /*
               The default table shows the SAME population the pipeline counts —
               the five stage statuses — not the wider `onlyOpen` list, which
@@ -804,8 +890,9 @@ export function OpenItemsTab({
               the row count under the table disagree on the page's own
               definition of an open item.
             */
-            initial={
-              lens === 'buyer' && desk
+            initial={tableAll
+              ? (desk ? { spendCategory: desk } : {})
+              : lens === 'buyer' && desk
                   // spendCategory, not purchGroup. The picker changed dimension
                   // on 22 Sep and this seed did not, so choosing a category
                   // filtered the table by a purchasing group of that name -
@@ -814,7 +901,7 @@ export function OpenItemsTab({
                   ? { ...sum.detailFilter, spendCategory: desk }
                   : sum.detailFilter
             }
-            initialLabel={lens === 'buyer' && desk ? `Open items in ${desk}` : 'Open items only'}
+            initialLabel={tableAll ? 'Every line, open and closed' : lens === 'buyer' && desk ? `Open items in ${desk}` : 'Open items only'}
             globalQuery={filterQuery}
           />
         </div>

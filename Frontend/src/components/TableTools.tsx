@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
 import { formatCell } from '../lib/format';
+import { groupColumns } from '../lib/detailGroups';
 import { ScrollFrame } from './ScrollFrame';
 
 /** A Detail-table column as another table offers it (`dt_<key>`). */
@@ -192,15 +193,22 @@ export function ColumnChooser({
             ))}
           </div>
           {more && more.length > 0 && (
-            <div className="dt-chooser-group">
+            <>
               <span className="dt-chooser-title">More columns — from the Detail table</span>
-              {more.filter(match).map((c) => (
-                <label key={c.key} className="dt-chip">
-                  <input type="checkbox" checked={visible.includes(c.key)} onChange={() => onToggle(c.key)} />
-                  {c.label}
-                </label>
-              ))}
-            </div>
+              <div className="dt-chooser-tiles">
+                {groupColumns(more.filter(match)).map((g) => (
+                  <div key={g.id} className="dt-chooser-group dt-chooser-tile">
+                    <span className="dt-chooser-title">{g.title}</span>
+                    {g.cols.map((c) => (
+                      <label key={c.key} className="dt-chip">
+                        <input type="checkbox" checked={visible.includes(c.key)} onChange={() => onToggle(c.key)} />
+                        {c.label}
+                      </label>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </>
           )}
           {onReset && (
             <div className="dt-chooser-group">

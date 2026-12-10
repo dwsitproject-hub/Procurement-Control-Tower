@@ -1,3 +1,4 @@
+import { groupColumns } from '../lib/detailGroups';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, downloadFile } from '../lib/api';
 import { ScrollFrame } from './ScrollFrame';
@@ -94,9 +95,9 @@ const FILTER_LABELS: Record<MultiKey, string> = {
 const ADDED_DEFAULTS = ['poDeliveryDate'];
 
 /** The filter bar's dimensions the table follows (the global filter, 7 Oct 2026). */
-const GLOBAL_KEYS = ['company', 'plant', 'purchOrg', 'year', 'monthKey'] as const;
+const GLOBAL_KEYS = ['company', 'plant', 'purchOrg', 'year', 'monthKey', 'segment'] as const;
 const GLOBAL_LABELS: Record<(typeof GLOBAL_KEYS)[number], string> = {
-  company: 'Company', plant: 'Plant', purchOrg: 'Purch Org', year: 'Year', monthKey: 'Month',
+  company: 'Company', plant: 'Plant', purchOrg: 'Purch Org', year: 'Year', monthKey: 'Month', segment: 'Segment',
 };
 
 const NUMERIC = new Set(['int', 'number', 'money', 'price', 'pct']);
@@ -193,6 +194,8 @@ export function DetailTable({
   const [exporting, setExporting] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
   const savedRef = useRef(false);
+  /** The column chooser's search (10 Dec 2026). */
+  const [colQuery, setColQuery] = useState('');
   const dragKey = useRef<string | null>(null);
   const [dragOver, setDragOver] = useState<string | null>(null);
 
@@ -542,14 +545,24 @@ export function DetailTable({
 
         {chooserOpen && data && (
           <div className="dt-chooser">
-            {/* SAP columns first, then Coupa's as their own group: they come
-                from a different system, live rather than from the published
-                version, and the reader should be able to see which is which. */}
-            {[false, true].map((coupa) => (
-              <div key={String(coupa)} className={coupa ? 'dt-chooser-group dt-chooser-coupa' : 'dt-chooser-group'}>
-                {coupa && <span className="dt-chooser-title">From Coupa (live)</span>}
-                {data.columns.filter((c) => Boolean(c.coupa) === coupa).map((c) => (
-                  <label key={c.key} className={coupa ? 'dt-chip dt-chip-coupa' : 'dt-chip'}>
+            {/* Grouped into tiles with a search (10 Dec 2026): 70-odd columns
+                in one run of checkboxes were hard to find. Coupa's stay their
+                own group - a different system, live rather than versioned. */}
+            <input
+              type="search"
+              className="dt-search tt-chooser-q"
+              placeholder="Find a column…"
+              value={colQuery}
+              onChange={(e) => setColQuery(e.target.value)}
+              aria-label="Find a column"
+            />
+            <div className="dt-chooser-tiles">
+            {groupColumns(data.columns.filter((c) => colQuery.trim() === ''
+              || c.label.toLowerCase().includes(colQuery.trim().toLowerCase()))).map((g) => (
+              <div key={g.id} className={g.id === 'coupa' ? 'dt-chooser-group dt-chooser-tile dt-chooser-coupa' : 'dt-chooser-group dt-chooser-tile'}>
+                <span className="dt-chooser-title">{g.title}</span>
+                {g.cols.map((c) => (
+                  <label key={c.key} className={g.id === 'coupa' ? 'dt-chip dt-chip-coupa' : 'dt-chip'}>
                     <input
                       type="checkbox"
                       checked={visible?.includes(c.key) ?? false}
@@ -560,6 +573,7 @@ export function DetailTable({
                 ))}
               </div>
             ))}
+            </div>
             <div className="dt-chooser-group">
               <button type="button" className="dt-btn" onClick={resetLayout} title="Your column order and choice are yours alone; this goes back to the default view">
                 Reset to default columns

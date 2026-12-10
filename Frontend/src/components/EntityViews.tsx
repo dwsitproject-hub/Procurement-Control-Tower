@@ -262,7 +262,7 @@ export function VendorsTab({ onDrill, filterQuery = '', currency = 'USD' }: {
     {/* On-time vs late in its own panel below (user decision 5 Aug 2026). */}
     <div className="panel" style={{ marginTop: '1rem' }}>
       <h3 className="pr-tbl-h"><Lbl>On-time vs late — GR vs PO delivery date, per vendor</Lbl></h3>
-      <VendorOtdBars onOpenVendor={setOpen} />
+      <VendorOtdBars onOpenVendor={setOpen} filterQuery={pageFilter} catOptions={catOptions} cats={cats} onCats={setCats} />
     </div>
 
     {open && <VendorModal code={open} onClose={() => setOpen(null)} onDrill={onDrill} currency={currency} filterQuery={pageFilter} />}
@@ -405,30 +405,69 @@ function VendorPivot({
 
 // ───────────────────────────── all-vendors on-time vs late (G3.2)
 
-function VendorOtdBars({ onOpenVendor }: { onOpenVendor: (code: string) => void }) {
+/**
+ * On-time vs late per vendor (10 Dec 2026, feedback 09 Dec): follows the
+ * page's filters and Item Category, sorts by most late, late share or average
+ * late, and says each vendor's average days late and its main categories.
+ */
+function VendorOtdBars({ onOpenVendor, filterQuery = '', catOptions, cats, onCats }: {
+  onOpenVendor: (code: string) => void;
+  filterQuery?: string;
+  catOptions: { value: string; label: string }[];
+  cats: string[];
+  onCats: (next: string[]) => void;
+}) {
   const [d, setD] = useState<Record<string, any> | null>(null);
+  const [sort, setSort] = useState<'lines' | 'late' | 'latePct' | 'avgLate'>('late');
   useEffect(() => {
-    api.get<Record<string, any>>('/api/v1/entity/vendor-otd?limit=60').then(setD).catch(() => setD(null));
-  }, []);
-  if (!d) return <div className="center-msg"><div className="spinner" />Loading…</div>;
+    let dead = false;
+    setD(null);
+    api.get<Record<string, any>>(`/api/v1/entity/vendor-otd?limit=60&sort=${sort}${filterQuery ? `&${filterQuery}` : ''}`)
+      .then((r) => { if (!dead) setD(r); })
+      .catch(() => { if (!dead) setD(null); });
+    return () => { dead = true; };
+  }, [sort, filterQuery]);
   return (
     <>
-      <p className="note" style={{ marginTop: 0 }}>{d.note}</p>
-      {d.vendors.map((v: any) => {
-        const total = v.onTime + v.late;
-        return (
-          <div key={v.vendorCode} className="ent-bar-row">
-            <span className="ent-bar-label" style={{ flexBasis: 220 }}>
-              <button className="cu-link" onClick={() => onOpenVendor(v.vendorCode)}>{v.vendorName ?? v.vendorCode}</button>
-            </span>
-            <span className="ent-bar-track otd-track">
-              <span className="otd-on" style={{ width: `${(v.onTime / total) * 100}%` }} title={`${v.onTime} on-time`} />
-              <span className="otd-late" style={{ width: `${(v.late / total) * 100}%` }} title={`${v.late} late`} />
-            </span>
-            <span className="ent-bar-val">{formatNumber(v.onTime)} / {formatNumber(v.late)} late</span>
-          </div>
-        );
-      })}
+      <div className="gf-bar" style={{ marginBottom: '.5rem' }}>
+        <span className="gf-label">Sort</span>
+        <select className="dt-search" style={{ flex: 'none', width: 'auto' }} value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} aria-label="Sort vendors">
+          <option value="late">Most late lines</option>
+          <option value="latePct">Highest late share</option>
+          <option value="avgLate">Longest average late</option>
+          <option value="lines">Most received lines</option>
+        </select>
+        <FilterDropdown label="Item Category" options={catOptions} selected={cats} onChange={onCats} />
+        {cats.length > 0 && <button className="gf-btn gf-clear" onClick={() => onCats([])}>Clear</button>}
+      </div>
+      {!d ? <div className="center-msg"><div className="spinner" />Loading…</div> : (
+        <>
+          <p className="note" style={{ marginTop: 0 }}>{d.note}</p>
+          {d.vendors.length === 0 && <p className="note">No received lines with a PO delivery date under these filters.</p>}
+          {d.vendors.map((v: any) => {
+            const total = v.onTime + v.late;
+            return (
+              <div key={v.vendorCode} className="ent-bar-row">
+                <span className="ent-bar-label" style={{ flexBasis: 220 }} title={(v.categories ?? []).join(', ')}>
+                  <button className="cu-link" onClick={() => onOpenVendor(v.vendorCode)}>{v.vendorName ?? v.vendorCode}</button>
+                  {(v.categories ?? []).length > 0 && <span className="otd-cats">{(v.categories as string[]).join(' · ')}</span>}
+                </span>
+                <span className="ent-bar-track otd-track">
+                  <span className="otd-on" style={{ width: `${(v.onTime / total) * 100}%` }} title={`${v.onTime} on-time`} />
+                  <span className="otd-late" style={{ width: `${(v.late / total) * 100}%` }} title={`${v.late} late`} />
+                </span>
+                <span className="ent-bar-val">
+                  {formatNumber(v.onTime)} / {formatNumber(v.late)} late
+                  {total > 0 && <span className="muted"> ({Math.round((v.late / total) * 100)}%)</span>}
+                  {v.avgLateDays !== null && v.avgLateDays !== undefined && (
+                    <span className="otd-avg" title="Average days past the PO delivery date, over the late lines"> · avg {formatNumber(Number(v.avgLateDays), 1)} d late</span>
+                  )}
+                </span>
+              </div>
+            );
+          })}
+        </>
+      )}
     </>
   );
 }

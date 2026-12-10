@@ -6,6 +6,7 @@
  * 9457, and nothing user-supplied reaches SQL as text.
  */
 
+import { lateToleranceDays } from '../modules/analytics/latetolerance.js';
 import { clearResultCache, memo } from '../modules/analytics/cache.js';
 import { warmDefaultView } from '../modules/analytics/warm.js';
 import { qint } from './guards.js';
@@ -1065,10 +1066,15 @@ export function mountExtraRoutes(r: Router, h: RouteHelpers): void {
   r.get('/api/v1/entity/vendor-otd', role('analyst', async (req, res, ctx) => {
     requireScope(ctx);
     const v = await version();
+    const tol = await lateToleranceDays();
     res.json({
       datasetVersionId: v.id,
-      note: 'On-time = receipt within 7 days of the PO delivery date (EINDT). EINDT equals the document date on 37.4% of lines — treat as indicative.',
-      vendors: await vendorOtdChart(v.id, ctx.scope, qint(req.query.limit, 40, 1, 100)),
+      toleranceDays: tol,
+      note: `On-time = receipt within ${tol} day${tol === 1 ? '' : 's'} of the PO delivery date (EINDT; the tolerance is set in Admin → Rules). EINDT equals the document date on 37.4% of lines — treat as indicative.`,
+      vendors: await vendorOtdChart(
+        v.id, ctx.scope, qint(req.query.limit, 40, 1, 100),
+        parseGlobalFilter(req.query as Record<string, unknown>), String(req.query.sort ?? 'lines'),
+      ),
     });
   }));
 
@@ -1102,7 +1108,7 @@ export function mountExtraRoutes(r: Router, h: RouteHelpers): void {
   r.put('/api/v1/admin/exclusions', role('admin', async (req, res, ctx) => {
     const b = (req.body ?? {}) as {
       docTypes?: unknown; purchGroups?: unknown; purchOrgs?: unknown; coupaPurchGroups?: unknown;
-      coupaPlants?: unknown; holdPos?: unknown; intercoVendorPrefixes?: unknown;
+      coupaPlants?: unknown; holdPos?: unknown; intercoVendorPrefixes?: unknown; poNoContains?: unknown;
     };
     const list = (x: unknown, cap = 50): string[] =>
       Array.isArray(x) ? x.map(String).map((v2) => v2.trim()).filter((v2) => v2 !== '').slice(0, cap) : [];
@@ -1116,11 +1122,13 @@ export function mountExtraRoutes(r: Router, h: RouteHelpers): void {
       coupaPlants: normalisePlantPrefixes(list(b.coupaPlants, 300)),
       holdPos: b.holdPos === true || b.holdPos === 'true',
       intercoVendorPrefixes: list(b.intercoVendorPrefixes),
+      poNoContains: list(b.poNoContains),
     };
 
     const before = await loadExclusions();
     // An older client that does not know the plant list must not wipe it.
     if (b.coupaPlants === undefined) next.coupaPlants = before.coupaPlants;
+    if (b.poNoContains === undefined) next.poNoContains = before.poNoContains;
     await saveExclusions(next, ctx.principal.userId);
     // The Coupa lists are live in the views, but memoised pages (Open Items'
     // Coupa invoice note) hold the old answer until the next publish - drop them.
@@ -1136,9 +1144,9 @@ export function mountExtraRoutes(r: Router, h: RouteHelpers): void {
     // enforced by views and is live the moment it is committed).
     const sapChanged =
       JSON.stringify([before.docTypes, before.purchGroups, before.purchOrgs,
-        before.holdPos, before.intercoVendorPrefixes])
+        before.holdPos, before.intercoVendorPrefixes, before.poNoContains])
       !== JSON.stringify([next.docTypes, next.purchGroups, next.purchOrgs,
-        next.holdPos, next.intercoVendorPrefixes]);
+        next.holdPos, next.intercoVendorPrefixes, next.poNoContains]);
     res.json({ saved: next, appliesFromNextRecompute: sapChanged, recomputeRequired: sapChanged });
   }));
 

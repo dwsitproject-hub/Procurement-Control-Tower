@@ -328,11 +328,16 @@ table.dd-tbl tbody tr.rd td { color: var(--muted); opacity: .7; }
 
 /* v1's rCls row tints — dark text pinned so the pastel rows stay readable in
    dark themes too (v1 forces its tables white; the tints assume dark text). */
-table.dd-tbl tbody tr.ra td { background: #fff1f2; border-left: 3px solid #fca5a5; color: #1E293B; }
-table.dd-tbl tbody tr.rb td { background: #fff7ed; border-left: 3px solid #fdba74; color: #1E293B; }
-table.dd-tbl tbody tr.rhold td { background: #fdf2f8; border-left: 3px solid #f9a8d4; color: #1E293B; }
-table.dd-tbl tbody tr.rp td { background: #faf5ff; border-left: 3px solid #c4b5fd; color: #1E293B; }
-table.dd-tbl tbody tr.rc td { background: #eff6ff; border-left: 3px solid #93c5fd; color: #1E293B; }
+table.dd-tbl tbody tr.ra td { background: #fff1f2;  color: #1E293B; }
+table.dd-tbl tbody tr.ra td:first-child { border-left: 3px solid #fca5a5; }
+table.dd-tbl tbody tr.rb td { background: #fff7ed;  color: #1E293B; }
+table.dd-tbl tbody tr.rb td:first-child { border-left: 3px solid #fdba74; }
+table.dd-tbl tbody tr.rhold td { background: #fdf2f8;  color: #1E293B; }
+table.dd-tbl tbody tr.rhold td:first-child { border-left: 3px solid #f9a8d4; }
+table.dd-tbl tbody tr.rp td { background: #faf5ff;  color: #1E293B; }
+table.dd-tbl tbody tr.rp td:first-child { border-left: 3px solid #c4b5fd; }
+table.dd-tbl tbody tr.rc td { background: #eff6ff;  color: #1E293B; }
+table.dd-tbl tbody tr.rc td:first-child { border-left: 3px solid #93c5fd; }
 
 /* v1's aging cells: teal fine, amber past the warn threshold, red past 2x.
    Selectors outweigh the row-tint rules, which pin their own text colour. */
@@ -1951,7 +1956,7 @@ button.tk-card:hover .tk-go { opacity: 1; transform: translateX(3px); }
 }
 
 /* The column chooser's search, for tables offering the Detail catalog (27 Nov 2026). */
-.tt-chooser-q { width: 100%; max-width: 320px; margin-bottom: .4rem; }
+.tt-chooser-q { width: 100%; max-width: 320px; margin-bottom: .4rem; flex: none; height: auto; align-self: flex-start; }
 
 /* What a card's dot means (27 Nov 2026). */
 .dot-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .9rem; font-size: .74rem; color: var(--muted); margin: 0 0 .5rem; }
@@ -1969,3 +1974,22 @@ button.tk-card:hover .tk-go { opacity: 1; transform: translateX(3px); }
   color: var(--warn); text-decoration: underline dotted; text-underline-offset: 2px; line-height: 1.3;
 }
 .kpi-split .kpi-extra:hover { text-decoration-style: solid; }
+
+/* The column chooser in tiles (10 Dec 2026). */
+.dt-chooser-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .6rem; margin: .4rem 0; }
+.dt-chooser-tile { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel, transparent); }
+.dt-chooser-tile .dt-chooser-title { margin-bottom: .2rem; }
+
+/* Open Items (10 Dec 2026): documents beside lines, a card name that filters
+   the backlog table, per-stage aging cells, the rows table's Show switch. */
+.oi-docs { font-size: .74rem; color: var(--muted); margin: .1rem 0 0; font-weight: 600; }
+.oi-total .oi-docs { font-size: .9rem; }
+.oi-stage-pick { cursor: pointer; border-radius: 6px; }
+.oi-stage-pick:hover .oi-stage-name { text-decoration: underline dotted; text-underline-offset: 3px; }
+.oi-stage-pick:focus-visible { outline: 2px solid var(--ring, var(--accent)); outline-offset: 2px; }
+.oi-sg-age { font-size: .72rem; font-weight: 700; }
+.oi-table-scope { margin: 0 0 .5rem; }
+
+/* Vendor on-time chart (10 Dec 2026): a vendor's categories and its average late. */
+.otd-cats { display: block; font-size: .68rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.otd-avg { color: var(--crit); font-weight: 600; }

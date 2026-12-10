@@ -48,6 +48,16 @@ export const RULE_DEFAULTS: RuleSnapshot = {
   // Deleted PRs and PO lines (and the orders of a deleted PR) are left out of
   // every fact at load time (7 Oct 2026). false keeps them, flagged, as before.
   'exclusions.deleted_docs': true,
+  // PO numbers containing any of these texts are left out (10 Dec 2026):
+  // temporary placeholder orders (SCPOTEMP...). Matched case-insensitively.
+  'exclusions.po_no_contains': ['POTEMP'],
+  // The Project segment of the All / Procurement / Project switch (10 Dec
+  // 2026): these purchasing organisations. Read in SQL (segment.ts).
+  'segments.project_purch_orgs': ['PRO2', 'PRO3'],
+  // Days after the PO delivery date a receipt still counts as on time (10 Dec
+  // 2026, feedback 09 Dec). The vendor pages used 7, the on-time KPI 0; one
+  // rule now sets both.
+  'delivery.late_tolerance_days': 7,
   // Coupa poller (TECH_04 §3.4). Credentials are env-only, never here.
   'coupa.sync_enabled': false,
   'coupa.sync_interval_minutes': 10,

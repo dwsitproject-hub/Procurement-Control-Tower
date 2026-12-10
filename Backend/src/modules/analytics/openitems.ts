@@ -38,6 +38,7 @@
  * PAST_SLA_DAYS is the one place that choice lives.
  */
 
+import { segmentSql } from './segment.js';
 import { query } from '../../db/client.js';
 import {
   DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeSql, type ScopeEntry,
@@ -124,6 +125,9 @@ export interface StageRow {
   standardLabels: string[];
   /** The detail filter that reproduces THIS card's population. */
   detailFilter: Record<string, string>;
+  /** Distinct documents behind the lines (10 Dec 2026): PRs for a requisition stage, POs otherwise. */
+  docs?: number;
+  docUnit?: 'PR' | 'PO';
 }
 
 export interface CategoryRow {
@@ -136,6 +140,8 @@ export interface CategoryRow {
   oldest: number | null;
   bands: number[];
   detailFilter: Record<string, string>;
+  /** Per stage group: open lines and their average age (10 Dec 2026). */
+  stageAging: { key: string; label: string; lines: number; avgDays: number | null; statuses: string }[];
 }
 
 /**
@@ -206,6 +212,9 @@ export interface OpenItemsSummary {
   money: MoneyCards;
   totalOpen: number;
   totalPastSla: number;
+  /** Distinct requisitions and orders behind the open lines (10 Dec 2026). */
+  totalPrs: number;
+  totalPos: number;
   /** The filter for "every open line this page counts". */
   detailFilter: Record<string, string>;
   /**
@@ -240,7 +249,31 @@ ${AGE_BANDS.map((b, i) => `  count(*) FILTER (WHERE ${ageBandPredicateSql('d.age
   count(*) FILTER (WHERE d.p_cat IN ('03-Standard','04-Planned'))::int    AS standard,
   count(*) FILTER (WHERE d.p_cat IS NULL
                       OR d.p_cat NOT IN ('01-Emergency','02-Urgent',
-                                         '03-Standard','04-Planned'))::int AS prio_unset`;
+                                         '03-Standard','04-Planned'))::int AS prio_unset,
+  -- The documents behind the lines (10 Dec 2026, feedback 09 Dec: "show the
+  -- number of PRs / POs beside the lines").
+  count(DISTINCT d.pr_no)::int                                            AS prs,
+  count(DISTINCT d.po_no)::int                                            AS pos`;
+
+/**
+ * Per-stage aging inside a category (10 Dec 2026, feedback 09 Dec): the open
+ * lines of each stage group, and how long they have waited on average.
+ * The groups follow the cards: PR approval, sourcing (approved, no PO), PO
+ * approval (pending or on hold), delivery (not or partly delivered).
+ */
+const STAGE_GROUPS: { key: string; label: string; statuses: string[] }[] = [
+  { key: 'prApproval', label: 'PR approval', statuses: ['Unapproved PR'] },
+  { key: 'sourcing', label: 'Sourcing', statuses: ['PR Approved-No PO'] },
+  { key: 'poApproval', label: 'PO approval', statuses: ['PO-Not Approved', 'HOLD PO'] },
+  { key: 'delivery', label: 'Delivery', statuses: ['PO-No GR', 'Partially Delivered'] },
+];
+const STAGE_GROUP_MEASURES = STAGE_GROUPS.map((g) => {
+  const inG = `d.status IN (${g.statuses.map((x) => `'${x}'`).join(',')})`;
+  // Quoted: unquoted, Postgres lowercases the alias and sg_prApproval_n came
+  // back as sg_prapproval_n, so two of the four columns read as zero.
+  return `count(*) FILTER (WHERE ${inG})::int AS "sg_${g.key}_n",
+  round(avg(d.age_days) FILTER (WHERE ${inG}))::int AS "sg_${g.key}_avg"`;
+}).join(',\n  ');
 
 /**
  * The global filter, expressed against core.v_detail.
@@ -287,6 +320,8 @@ function detailFilterClause(
   // here at all. Named in the response rather than ignored in silence.
   // 030 put spend_category on the view, so this one IS applied now.
   add('d.spend_category', f.spendCategory);
+  // All / Procurement / Project (10 Dec 2026).
+  if (f.segment !== undefined) parts.push(segmentSql('detail', 'd.', f.segment));
   if ((f.sizeBand?.length ?? 0) > 0) ignored.push('PO size band');
   if ((f.managedBy?.length ?? 0) > 0) ignored.push('HO/Site');
   // Both mean "delivered vs not", and every stage this page counts is already
@@ -413,8 +448,17 @@ export async function openItemsSummary(
       prioUnset: n('prio_unset'),
       standardLabels: STANDARD_LABELS,
       detailFilter: { status: s.status },
+      ...(s.status === 'Unapproved PR' || s.status === 'PR Approved-No PO'
+        ? { docs: n('prs'), docUnit: 'PR' as const }
+        : { docs: n('pos'), docUnit: 'PO' as const }),
     };
   });
+  // The page's documents, counted once across stages (a PR can sit in two).
+  const [docTotals] = await query<{ prs: number; pos: number }>(
+    `SELECT count(DISTINCT d.pr_no)::int AS prs, count(DISTINCT d.po_no)::int AS pos
+       FROM core.v_detail d WHERE ${w.sql}`,
+    w.params,
+  );
 
   /*
    * "PO not delivered" as two cards (19 Nov 2026): ordered and not received,
@@ -452,6 +496,8 @@ export async function openItemsSummary(
         standard: n('standard'),
         prioUnset: n('prio_unset'),
         detailFilter: { status: 'PO-No GR', paidState: paid ? 'paid' : 'unpaid' },
+        docs: n('pos'),
+        docUnit: 'PO' as const,
       };
     });
   });
@@ -506,7 +552,8 @@ export async function openItemsSummary(
   const categories = await query<Record<string, unknown>>(
     `SELECT COALESCE(NULLIF(d.spend_category, ''), '(none)') AS desk,
             COALESCE(NULLIF(d.spend_category, ''), '(no spend category)') AS label,
-            ${MEASURES}
+            ${MEASURES},
+            ${STAGE_GROUP_MEASURES}
        FROM core.v_detail d
       WHERE ${catSql}
       GROUP BY 1, 2
@@ -618,6 +665,8 @@ export async function openItemsSummary(
       prioUnset: n('prio_unset'),
       standardLabels: STANDARD_LABELS,
       detailFilter: { moneyState: key },
+      docs: n('pos'),
+      docUnit: 'PO',
       valueIdr: r?.['value_idr'] === null || r?.['value_idr'] === undefined
         ? null : Number(r['value_idr']),
       note: meta.note,
@@ -642,6 +691,13 @@ export async function openItemsSummary(
       detailFilter: (r['desk'] === '(none)'
         ? {}
         : { ...stageDetail, spendCategory: String(r['desk']), ...sectionDetail }) as Record<string, string>,
+      stageAging: STAGE_GROUPS.map((g) => ({
+        key: g.key,
+        label: g.label,
+        lines: Number(r[`sg_${g.key}_n`] ?? 0),
+        avgDays: r[`sg_${g.key}_avg`] === null || r[`sg_${g.key}_avg`] === undefined ? null : Number(r[`sg_${g.key}_avg`]),
+        statuses: g.statuses.join(','),
+      })),
     })),
     categoryFilter: {
       applied: section,
@@ -664,6 +720,8 @@ export async function openItemsSummary(
     },
     totalOpen: stages.reduce((a, s) => a + s.count, 0),
     totalPastSla: stages.reduce((a, s) => a + s.pastSla, 0),
+    totalPrs: docTotals?.prs ?? 0,
+    totalPos: docTotals?.pos ?? 0,
     detailFilter: { status: ALL_STAGE_STATUSES },
     filterIgnored: w.ignored,
   };

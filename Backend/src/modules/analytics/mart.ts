@@ -7,6 +7,7 @@
  * construction rather than by convention.
  */
 
+import { LATE_TOL_SQL } from './latetolerance.js';
 import type pg from 'pg';
 import {
   expediteEffectiveness, mean, median, percentile, shareOverThreshold,
@@ -257,11 +258,11 @@ export async function inlineKpis(
   await block([['otd_vs_requested', 'percent']], async () => {
     const c = fc('po_line', '');
     const [row] = await q<{ ok: number; tot: number; okl: number; totl: number; oki: number; toti: number }>(
-      `SELECT count(*) FILTER (WHERE receipt_date <= delivery_date)::int AS ok,
+      `SELECT count(*) FILTER (WHERE receipt_date <= delivery_date + ${LATE_TOL_SQL})::int AS ok,
               count(*)::int AS tot,
-              count(*) FILTER (WHERE receipt_date <= delivery_date AND ${vendorTypePredicate('vendor_code', 'local')})::int AS okl,
+              count(*) FILTER (WHERE receipt_date <= delivery_date + ${LATE_TOL_SQL} AND ${vendorTypePredicate('vendor_code', 'local')})::int AS okl,
               count(*) FILTER (WHERE ${vendorTypePredicate('vendor_code', 'local')})::int AS totl,
-              count(*) FILTER (WHERE receipt_date <= delivery_date AND ${vendorTypePredicate('vendor_code', 'import')})::int AS oki,
+              count(*) FILTER (WHERE receipt_date <= delivery_date + ${LATE_TOL_SQL} AND ${vendorTypePredicate('vendor_code', 'import')})::int AS oki,
               count(*) FILTER (WHERE ${vendorTypePredicate('vendor_code', 'import')})::int AS toti
          FROM core.fact_po_line
         WHERE dataset_version_id = $1 AND NOT is_deleted AND NOT is_sto

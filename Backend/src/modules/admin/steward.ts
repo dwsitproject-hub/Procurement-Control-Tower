@@ -38,6 +38,8 @@ export interface Exclusions {
    * Empty by default, so this excludes nothing until it is filled in.
    */
   intercoVendorPrefixes: string[];
+  /** PO numbers containing any of these texts are excluded (10 Dec 2026). */
+  poNoContains: string[];
   /**
    * Purchasing groups excluded from the COUPA store only (019).
    *
@@ -65,7 +67,7 @@ export interface Exclusions {
 export const EXCLUSION_KEYS = [
   'exclusions.doc_types', 'exclusions.purch_groups', 'exclusions.purch_orgs',
   'exclusions.coupa_purch_groups', 'exclusions.coupa_plants',
-  'exclusions.hold_pos', 'exclusions.interco_vendor_prefixes',
+  'exclusions.hold_pos', 'exclusions.interco_vendor_prefixes', 'exclusions.po_no_contains',
 ] as const;
 
 export async function loadExclusions(): Promise<Exclusions> {
@@ -89,6 +91,9 @@ export async function loadExclusions(): Promise<Exclusions> {
     coupaPlants: get('exclusions.coupa_plants'),
     holdPos: rawHold === true || rawHold === 'true',
     intercoVendorPrefixes: get('exclusions.interco_vendor_prefixes'),
+    // Never saved = the default (POTEMP), so the panel shows what applies.
+    poNoContains: rows.some((r) => r.rule_key === 'exclusions.po_no_contains')
+      ? get('exclusions.po_no_contains') : ['POTEMP'],
   };
 }
 
@@ -106,6 +111,8 @@ export async function saveExclusions(e: Exclusions, userId: string | null): Prom
     // prefix typed in lower case would otherwise silently match nothing.
     ['exclusions.interco_vendor_prefixes',
       e.intercoVendorPrefixes.map((x) => x.trim().toUpperCase()).filter((x) => x !== '')],
+    ['exclusions.po_no_contains',
+      e.poNoContains.map((x) => x.trim().toUpperCase()).filter((x) => x !== '')],
     ['exclusions.hold_pos', e.holdPos],
   ] as const) {
     await exec(

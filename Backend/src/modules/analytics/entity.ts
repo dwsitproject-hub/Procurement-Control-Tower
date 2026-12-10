@@ -10,6 +10,7 @@
 
 import { buildFilterClause, type GlobalFilter } from './globalfilter.js';
 import { vendorTypePredicate, type VendorType } from './vendortype.js';
+import { LATE_TOL_SQL, lateToleranceDays } from './latetolerance.js';
 import { query, queryOne } from '../../db/client.js';
 import { spendCategoryWithPlantSql } from '@pct/rules';
 import { mintScopedQuery, scopeSql, type ScopeEntry } from '../authz/scope.js';
@@ -135,9 +136,9 @@ const VENDOR_SORT: Record<string, string> = {
   materials: 'count(DISTINCT pol.material_code)',
   areas: 'count(DISTINCT pol.plant)',
   otdPct: `(count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7))::numeric
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL}))::numeric
            / NULLIF(count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL), 0)`,
-  avgDaysLate: 'avg(pol.receipt_date - pol.delivery_date) FILTER (WHERE pol.receipt_date > pol.delivery_date)',
+  avgDaysLate: `avg(pol.receipt_date - pol.delivery_date) FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL})`,
   openExposureUsd: 'sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0)',
   openExposureIdr: 'sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0)',
 };
@@ -194,10 +195,10 @@ export async function vendorList(
             count(DISTINCT pol.material_code)::int AS materials,
             count(DISTINCT pol.plant)::int AS areas,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7)::int AS otd_num,
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS otd_num,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL)::int AS otd_den,
             avg(pol.receipt_date - pol.delivery_date)
-              FILTER (WHERE pol.receipt_date > pol.delivery_date) AS avg_late,
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}) AS avg_late,
             sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_usd,
             sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_idr,
             -- Supplier master is current state, not a versioned fact, so it is
@@ -256,6 +257,7 @@ export async function vendorDetail(
   const params = s0.params;
   params.push(vendorCode);
   const vp = `$${params.length}`;
+  const tolDays = await lateToleranceDays();
   // The page's filter bar applies here too, as it does in Category 360: the
   // vendor list showed 2026 figures while this popup showed all time
   // (functional test FT-25, 12 Nov 2026). Every query below shares this WHERE.
@@ -283,10 +285,10 @@ export async function vendorDetail(
             min(pol.document_date)::text AS first_seen,
             max(pol.document_date)::text AS last_seen,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7)::int AS otd_num,
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS otd_num,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL)::int AS otd_den,
             avg(pol.receipt_date - pol.delivery_date)
-              FILTER (WHERE pol.receipt_date > pol.delivery_date) AS avg_late,
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}) AS avg_late,
             sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_usd,
             sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_idr,
             sum(pol.still_invoice_val_usd)
@@ -384,13 +386,13 @@ export async function vendorDetail(
   const deliveryAging = await query<{ bucket: string; ord: number; n: number }>(
     `SELECT CASE
               WHEN pol.receipt_date <= pol.delivery_date THEN 'Early / on-time'
-              WHEN pol.receipt_date <= pol.delivery_date + 7 THEN '1-7d (grace)'
+              WHEN pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL} THEN 'within tolerance'
               WHEN pol.receipt_date <= pol.delivery_date + 14 THEN '8-14d late'
               WHEN pol.receipt_date <= pol.delivery_date + 30 THEN '15-30d late'
               ELSE '>30d late' END AS bucket,
             min(CASE
               WHEN pol.receipt_date <= pol.delivery_date THEN 1
-              WHEN pol.receipt_date <= pol.delivery_date + 7 THEN 2
+              WHEN pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL} THEN 2
               WHEN pol.receipt_date <= pol.delivery_date + 14 THEN 3
               WHEN pol.receipt_date <= pol.delivery_date + 30 THEN 4
               ELSE 5 END) AS ord,
@@ -472,7 +474,7 @@ export async function vendorDetail(
       materialsSupplied: bio.materials,
       areasServed: bio.areas,
       otdPct: bio.otd_den > 0 ? Math.round((bio.otd_num / bio.otd_den) * 1000) / 10 : null,
-      otdCaveat: 'On-time = receipt within 7 days of the PO delivery date (EINDT). EINDT equals the document date on 37.4% of all lines, so treat as indicative.',
+      otdCaveat: `On-time = receipt within ${tolDays} day${tolDays === 1 ? '' : 's'} of the PO delivery date (EINDT; the tolerance is set in Admin → Rules). EINDT equals the document date on 37.4% of all lines, so treat as indicative.`,
       avgDaysLate: bio.avg_late === null ? null : Math.round(Number(bio.avg_late) * 10) / 10,
       openExposureUsd: bio.open_usd,
       openExposureIdr: bio.open_idr,
@@ -682,23 +684,46 @@ export async function vendorPivotMaterials(
 }
 
 /** v1's all-vendors On-Time vs Late stacked chart (grace +7d, GR vs EINDT). */
+/**
+ * The order of the on-time / late chart (10 Dec 2026, feedback 09 Dec: "sort
+ * by most late, and show the average late"). Whitelisted: the request picks a
+ * key, never SQL.
+ */
+const OTD_SORT: Record<string, string> = {
+  lines: 'count(*) DESC',
+  late: '"late" DESC, count(*) DESC',
+  latePct: '"late"::numeric / NULLIF(count(*), 0) DESC, "late" DESC',
+  avgLate: '"avgLateDays" DESC NULLS LAST, "late" DESC',
+};
+
 export async function vendorOtdChart(
   versionId: number,
   scope: readonly ScopeEntry[],
   limit: number,
+  /** The page's filters, Item Category included (10 Dec 2026). */
+  filter: GlobalFilter = {},
+  sort = 'lines',
 ): Promise<Record<string, unknown>[]> {
-  const { where, params } = scoped(versionId, scope, 'pol');
+  const s0 = scoped(versionId, scope, 'pol');
+  const params = s0.params;
+  const gfc = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  params.push(...gfc.params);
   params.push(limit);
   return query(
     `SELECT pol.vendor_code AS "vendorCode", max(pol.vendor_name) AS "vendorName",
-            count(*) FILTER (WHERE pol.receipt_date <= pol.delivery_date + 7)::int AS "onTime",
-            count(*) FILTER (WHERE pol.receipt_date > pol.delivery_date + 7)::int AS "late"
+            count(*) FILTER (WHERE pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS "onTime",
+            count(*) FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL})::int AS "late",
+            -- Days past the PO delivery date, over the lines counted late.
+            round(avg(pol.receipt_date - pol.delivery_date)
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}), 1)::float AS "avgLateDays",
+            -- The categories the vendor's lines here belong to, most lines first.
+            (array_agg(DISTINCT pol.spend_category) FILTER (WHERE pol.spend_category IS NOT NULL))[1:3] AS "categories"
        FROM core.fact_po_line pol
-      WHERE ${where} AND NOT pol.is_sto AND NOT pol.is_deleted
+      WHERE ${s0.where}${gfc.sql} AND NOT pol.is_sto AND NOT pol.is_deleted
         AND pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
         AND pol.vendor_code IS NOT NULL
       GROUP BY pol.vendor_code
-      ORDER BY count(*) DESC
+      ORDER BY ${OTD_SORT[sort] ?? OTD_SORT['lines']}
       LIMIT $${params.length}`,
     params,
   );

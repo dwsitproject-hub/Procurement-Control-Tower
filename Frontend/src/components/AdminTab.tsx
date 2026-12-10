@@ -41,6 +41,8 @@ interface Exclusions {
   holdPos: boolean;
   /** Vendor CODE prefixes treated as intercompany. Needs a recompute. */
   intercoVendorPrefixes: string[];
+  /** PO numbers containing any of these texts (10 Dec 2026, e.g. POTEMP). Needs a recompute. */
+  poNoContains: string[];
 }
 
 interface CoupaOpt {
@@ -80,6 +82,7 @@ const ADMIN_SECTIONS = [
   { id: 'mapping', label: 'Column Mapping', icon: '🔧', adminOnly: false },
   { id: 'fx', label: 'FX Rates', icon: '💱', adminOnly: false },
   { id: 'notify', label: 'Notifications', icon: '📧', adminOnly: false },
+  { id: 'rules', label: 'Rules', icon: '📐', adminOnly: true },
 ] as const;
 type AdminSection = (typeof ADMIN_SECTIONS)[number]['id'];
 
@@ -138,6 +141,7 @@ export function AdminTab({ isAdmin, canIngest, section, onSection }: {
       {active === 'mapping' && <MappingsPanel />}
       {active === 'fx' && <FxPanel />}
       {active === 'notify' && <NotifyTab isAdmin={isAdmin} />}
+      {active === 'rules' && <RulesPanel />}
     </>
   );
 }
@@ -194,7 +198,7 @@ function ExclusionsPanel({ isAdmin }: { isAdmin: boolean }) {
       '/api/v1/admin/exclusions',
     )
       .then((d) => {
-        setCurrent({ ...d.current, coupaPlants: d.current.coupaPlants ?? [] });
+        setCurrent({ ...d.current, coupaPlants: d.current.coupaPlants ?? [], poNoContains: d.current.poNoContains ?? [] });
         setPrefixText(null);
         setFreeText({});
         setOptions(d.options as never);
@@ -501,6 +505,29 @@ function ExclusionsPanel({ isAdmin }: { isAdmin: boolean }) {
             {current.intercoVendorPrefixes.length === 1 ? '' : 'es'}.
           </p>
         )}
+        <label className="cu-field" style={{ maxWidth: '32rem' }}>
+          PO numbers containing
+          <input
+            className="gf-search-in"
+            disabled={!isAdmin}
+            placeholder="e.g. POTEMP — separate with a comma"
+            value={freeText['poNoContains'] ?? current.poNoContains.join(', ')}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setFreeText({ ...freeText, poNoContains: raw });
+              setCurrent({
+                ...current,
+                poNoContains: raw.split(/[,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x !== ''),
+              });
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="note" style={{ margin: 0 }}>
+          Temporary placeholder orders (<code>SCPOTEMP</code>, an &quot;opening DP&quot; against a temporary
+          vendor) are not purchases: a PO whose number contains any of these texts is left out, every
+          line of it. The default is <code>POTEMP</code>.
+        </p>
         <p className="note" style={{ margin: 0 }}>
           A <strong>code prefix</strong>, not a name match. Matching the name on “INTERCO” also
           hits <code>INTERCON TERMINAL INDONESIA</code>, a genuine third-party supplier, so a
@@ -565,6 +592,75 @@ function ExclusionsPanel({ isAdmin }: { isAdmin: boolean }) {
           </button>
         </div>
       )}
+      {msg && <p className="note" style={{ marginTop: '.5rem' }}>{msg}</p>}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────── rules
+
+/**
+ * Settings that decide how figures are read (10 Dec 2026, feedback 09 Dec):
+ * the late-delivery tolerance and the Project purchasing organisations. Both
+ * are read in SQL at query time, so a change shows on the next page load; the
+ * precomputed on-time KPI follows at the next Rebuild or load.
+ */
+function RulesPanel() {
+  const [rules, setRules] = useState<Record<string, any> | null>(null);
+  const [tol, setTol] = useState('');
+  const [orgs, setOrgs] = useState('');
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => api.get<{ rules: Record<string, any> }>('/api/v1/admin/rules')
+    .then((r) => {
+      setRules(r.rules);
+      setTol(String(r.rules['delivery.late_tolerance_days'] ?? 7));
+      setOrgs(((r.rules['segments.project_purch_orgs'] as string[] | undefined) ?? ['PRO2', 'PRO3']).join(', '));
+    })
+    .catch((e: Error) => setMsg(e.message));
+  useEffect(() => { void load(); }, []);
+  const today = new Date().toISOString().slice(0, 10);
+  const save = async () => {
+    const t = Number(tol);
+    if (!Number.isInteger(t) || t < 0 || t > 365) { setMsg('The tolerance must be a whole number of days, 0 to 365.'); return; }
+    const list = orgs.split(/[,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x !== '');
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.put('/api/v1/admin/rules/delivery.late_tolerance_days', { value: t, effectiveFrom: today, note: 'Admin → Rules' });
+      await api.put('/api/v1/admin/rules/segments.project_purch_orgs', { value: list, effectiveFrom: today, note: 'Admin → Rules' });
+      setMsg('Saved. Vendor 360 and the Project switch use it from the next page load; Admin → SAP Data Sync → Rebuild once to refresh the precomputed on-time KPI.');
+      void load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'save failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!rules) return <div className="panel">{msg ? <p className="err">{msg}</p> : <div className="spinner" />}</div>;
+  return (
+    <div className="panel">
+      <h2>📐 <Lbl>Rules</Lbl></h2>
+      <label className="cu-field" style={{ maxWidth: '24rem' }}>
+        Late delivery tolerance (days)
+        <input className="gf-search-in" type="number" min={0} max={365} value={tol} onChange={(e) => setTol(e.target.value)} />
+      </label>
+      <p className="note">
+        A goods receipt up to this many days after the PO delivery date counts as <strong>on time</strong>;
+        later is <strong>late</strong>. Used by Vendor 360 (OTD %, average late, the on-time vs late chart) and
+        the on-time KPI, which until now used 7 and 0 days respectively.
+      </p>
+      <label className="cu-field" style={{ maxWidth: '24rem' }}>
+        Project purchasing organisations
+        <input className="gf-search-in" value={orgs} onChange={(e) => setOrgs(e.target.value)} placeholder="PRO2, PRO3" />
+      </label>
+      <p className="note">
+        What <strong>Project</strong> means in the filter bar&apos;s All / Procurement / Project switch; Procurement
+        is everything else. A requisition is Project by its own purchasing organisation, an order line by its own
+        or by its requisition&apos;s. An organisation listed in Data Exclusions is not in the data at all, so it
+        cannot be shown under Project.
+      </p>
+      <button className="dt-btn" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save rules'}</button>
       {msg && <p className="note" style={{ marginTop: '.5rem' }}>{msg}</p>}
     </div>
   );

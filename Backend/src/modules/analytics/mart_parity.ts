@@ -1830,6 +1830,25 @@ export const PARITY_CHARTS: ChartSpec[] = [
            GROUP BY 1,2 ORDER BY 3 DESC LIMIT 20`,
   },
   {
+    // GR against the PR's delivery plan (10 Dec 2026, feedback 09 Dec): the
+    // received order lines of a requisition, by how late the receipt was
+    // against the date on the PR. PO-line grain, so the drill opens the lines.
+    chartId: 'pr_plan_vs_gr', seriesKey: 'lines', seriesLabel: 'Received PO lines', unit: 'count',
+    sql: `SELECT b.k AS bucket_key, b.k AS bucket_label,
+                 count(*)::numeric AS value, count(*)::int AS row_count,
+                 jsonb_build_object('grain','po_line','columns','delivery','filters',
+                   jsonb_build_object('prPlanBand', b.k,'hasReceipt',true,'hasPr',true)) AS drill
+            FROM ${POL} pol JOIN ${PRI} pri
+              ON pri.dataset_version_id = pol.dataset_version_id
+             AND pri.pr_no = pol.pr_no AND pri.pr_item = pol.pr_item
+            CROSS JOIN LATERAL (SELECT CASE WHEN (pol.receipt_date - pri.deliv_date_raw) <= 0 THEN 'On time or early' WHEN (pol.receipt_date - pri.deliv_date_raw) <= 7 THEN '1-7 d late'
+                       WHEN (pol.receipt_date - pri.deliv_date_raw) <= 30 THEN '8-30 d late' WHEN (pol.receipt_date - pri.deliv_date_raw) <= 90 THEN '31-90 d late' ELSE '> 90 d late' END AS k,
+                                       CASE WHEN (pol.receipt_date - pri.deliv_date_raw) <= 0 THEN 1 WHEN (pol.receipt_date - pri.deliv_date_raw) <= 7 THEN 2 WHEN (pol.receipt_date - pri.deliv_date_raw) <= 30 THEN 3 WHEN (pol.receipt_date - pri.deliv_date_raw) <= 90 THEN 4 ELSE 5 END AS o) b
+           WHERE pol.dataset_version_id = $1 AND pol.receipt_date IS NOT NULL AND pri.deliv_date_raw IS NOT NULL
+             AND NOT pol.is_sto AND NOT pol.is_deleted
+           GROUP BY 1,2, b.o ORDER BY b.o`,
+  },
+  {
     chartId: 'pr_approval_distribution', seriesKey: 'items', seriesLabel: 'PR items', unit: 'count',
     sql: `SELECT ${DIST_BUCKETS} AS bucket_key, ${DIST_BUCKETS} || ' days' AS bucket_label,
                  count(*)::numeric AS value, count(*)::int AS row_count,
@@ -2557,6 +2576,21 @@ export const PARITY_CHARTS: ChartSpec[] = [
                    jsonb_build_object('purchGroup', purch_group,'notSto',true,'notDeleted',true)) AS drill
             FROM ${POL} WHERE dataset_version_id = $1 AND NOT is_sto AND NOT is_deleted
            GROUP BY 1,2 ORDER BY 3 DESC`,
+  },
+  // ── PO documents per Purchasing PIC (10 Dec 2026, feedback 03 Dec) ──
+  // The PIC is the SAP user who CREATED the order, named from the SAP Users
+  // list. Documents, so a ten-line PO counts once; the drill opens its lines.
+  {
+    chartId: 'po_by_creator', seriesKey: 'documents', seriesLabel: 'PO documents', unit: 'count',
+    sql: `SELECT COALESCE(NULLIF(created_by, ''), '') AS bucket_key,
+                 COALESCE(NULLIF(created_by, ''), '(unknown)')
+                   || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su
+                                                 WHERE _su.user_id = ${POL}.created_by), ''), '') AS bucket_label,
+                 count(DISTINCT po_no)::numeric AS value, count(*)::int AS row_count,
+                 jsonb_build_object('grain','po_line','filters',
+                   jsonb_build_object('createdBy', COALESCE(NULLIF(created_by, ''), ''),'notSto',true,'notDeleted',true)) AS drill
+            FROM ${POL} WHERE dataset_version_id = $1 AND NOT is_sto AND NOT is_deleted
+           GROUP BY 1,2 ORDER BY 3 DESC LIMIT 25`,
   },
   // ── v1's ch-po-catcnt: lines AND documents per material category ──
   {

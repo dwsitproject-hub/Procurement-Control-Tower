@@ -26,6 +26,7 @@ import {
 import { compileCustomFilter } from './custom.js';
 import { datePredicate, dimPredicate, managedBySql } from './globalfilter.js';
 import { parseVendorType, vendorTypePredicate } from './vendortype.js';
+import { parseSegment, segmentSql } from './segment.js';
 
 const env = loadEnv();
 
@@ -340,6 +341,13 @@ const FILTERS: Record<string, Compiler> = {
    * more rows than the bar counted. Testing existence makes the predicate mean
    * what the SQL means, under exclusions and without them.
    */
+  /** The receipt against the PR's delivery date, in pr_plan_vs_gr's bands (10 Dec 2026). */
+  prPlanBand: (v, a, ps) => `EXISTS (SELECT 1 FROM core.fact_pr_item _pb
+                              WHERE _pb.dataset_version_id = ${a}.dataset_version_id
+                                AND _pb.pr_no = ${a}.pr_no AND _pb.pr_item = ${a}.pr_item
+                                AND _pb.deliv_date_raw IS NOT NULL AND ${a}.receipt_date IS NOT NULL
+                                AND CASE WHEN (${a}.receipt_date - _pb.deliv_date_raw) <= 0 THEN 'On time or early' WHEN (${a}.receipt_date - _pb.deliv_date_raw) <= 7 THEN '1-7 d late'
+                       WHEN (${a}.receipt_date - _pb.deliv_date_raw) <= 30 THEN '8-30 d late' WHEN (${a}.receipt_date - _pb.deliv_date_raw) <= 90 THEN '31-90 d late' ELSE '> 90 d late' END = ${p(ps, String(v))})`,
   hasPr: (_v, a) => `EXISTS (SELECT 1 FROM core.fact_pr_item _hp
                               WHERE _hp.dataset_version_id = ${a}.dataset_version_id
                                 AND _hp.pr_no = ${a}.pr_no AND _hp.pr_item = ${a}.pr_item)`,
@@ -486,6 +494,9 @@ const FILTERS: Record<string, Compiler> = {
   companyCode: (v, a, ps) => `${a}.company_code = ${p(ps, String(v))}`,
   purchGroup: (v, a, ps) =>
     v === null ? `${a}.purch_group IS NULL` : `${a}.purch_group = ${p(ps, String(v))}`,
+  /** The SAP user who created the PO (10 Dec 2026, "# of PO per Purchasing PIC"). */
+  createdBy: (v, a, ps) =>
+    v === null || v === '' ? `(${a}.created_by IS NULL OR ${a}.created_by = '')` : `${a}.created_by = ${p(ps, String(v))}`,
   /**
    * The PO's CURRENT approver (23 Nov 2026): the first unapproved step of its
    * SAP release strategy. null = a pending PO with no open step recorded.
@@ -517,6 +528,11 @@ const FILTERS: Record<string, Compiler> = {
     const vt = parseVendorType(v);
     if (vt === null) return 'FALSE';
     return poLineScoped(grain, a, vendorTypePredicate('vendor_code', vt));
+  },
+  /** All / Procurement / Project (segment.ts, 10 Dec 2026). */
+  segment: (v, a, _ps, grain) => {
+    const sg = parseSegment(v);
+    return sg === null || grain === undefined ? 'TRUE' : segmentSql(grain, `${a}.`, sg);
   },
   materialCode: (v, a, ps) => `${a}.material_code = ${p(ps, String(v))}`,
   materialGroup: (v, a, ps) => `${a}.material_group = ${p(ps, String(v))}`,
@@ -951,6 +967,7 @@ function detailHandoffFor(filters: Record<string, unknown>): DrillPage['detailHa
       case 'open': params['onlyOpen'] = 'true'; break;
       case 'vendorCode': case 'materialCode': params['q'] = String(v); break;
       case 'notDeleted': break; // detail excludes deleted by default
+      case 'segment': params['segment'] = String(v); break;
       default: unmapped.push(k);
     }
   }
@@ -1044,7 +1061,7 @@ const SELECTS: Record<Grain, string> = {
             f.aging_days AS "agingDays", f.total_value_idr AS "totalValueIdr",
             f.total_value_usd AS "totalValueUsd",
             f.requisition_date AS "requisitionDate", f.wbs_status AS "_wbs"`,
-  po_line: `f.po_no AS "poNo", f.po_item AS "poItem", f.pr_no AS "prNo", f.short_text AS "shortText",
+  po_line: `f.po_no AS "poNo", f.po_item AS "poItem", COALESCE(f.pr_no, f.pr_ref_no) AS "prNo", f.short_text AS "shortText",
             f.vendor_name AS "vendorName", ${plantLabelSql('f.plant')} AS plant, f.purch_org AS "purchOrg",
             f.purch_group AS "purchGroup", pg.description AS "purchGroupName",
             f.spend_category AS "spendCategory",

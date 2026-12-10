@@ -217,6 +217,20 @@ export async function runTransform(
     .filter((x) => x !== '');
   const isInterco = (code: string | null): boolean =>
     code !== null && exIntercoPrefixes.some((pre) => code.toUpperCase().startsWith(pre));
+  /**
+   * PO numbers containing a text (10 Dec 2026, feedback 03 Dec: "POTEMP").
+   * Temporary placeholder orders such as SCPOTEMP / SCPOTEMP1 - an "opening
+   * DP" against a temporary vendor - are not purchases. A whole document, so
+   * it is tested with the header rules below and its requisition goes with it.
+   */
+  const exPoNoContains = ((rules['exclusions.po_no_contains'] as string[] | undefined) ?? [])
+    .map((x) => String(x).trim().toUpperCase())
+    .filter((x) => x !== '');
+  const poNoExclusion = (poNo: string | null): string | null => {
+    if (poNo === null) return null;
+    const hit = exPoNoContains.find((t) => poNo.toUpperCase().includes(t));
+    return hit === undefined ? null : `po_no contains ${hit}`;
+  };
   let excludedPoLines = 0;
   let excludedPrItems = 0;
   /**
@@ -475,11 +489,11 @@ export async function runTransform(
    */
   const poExclusionOf = (p: StagedRow['payload']): string | null => {
     const docType = s(p.docType);
-    const own = exDeleted && (s(p.deletionIndicator) ?? '').trim().toUpperCase() === 'L' ? 'deleted'
+    const own = poNoExclusion(s(p.poNo)) ?? (exDeleted && (s(p.deletionIndicator) ?? '').trim().toUpperCase() === 'L' ? 'deleted'
       : docType !== null && exDocTypes.has(docType) ? `doc_type=${docType}`
         : exPurchGroups.has(s(p.purchGroup) ?? '') ? `purch_group=${s(p.purchGroup)}`
           : exPurchOrgs.has(s(p.purchOrg) ?? '') ? `purch_org=${s(p.purchOrg)}`
-            : null;
+            : null);
     if (own !== null) return own;
     const prKey = `${s(p.prNo)}|${i(p.prItem)}`;
     const fromRequisition = excludedPrReason.get(prKey);
@@ -614,11 +628,11 @@ export async function runTransform(
     const docType = s(p.docType);
 
     // Same tests, in the same order, as poExclusionOf above.
-    const ownExclusion = exDeleted && (s(p.deletionIndicator) ?? '').trim().toUpperCase() === 'L' ? 'deleted'
+    const ownExclusion = poNoExclusion(poNo) ?? (exDeleted && (s(p.deletionIndicator) ?? '').trim().toUpperCase() === 'L' ? 'deleted'
       : docType !== null && exDocTypes.has(docType) ? `doc_type=${docType}`
       : exPurchGroups.has(s(p.purchGroup) ?? '') ? `purch_group=${s(p.purchGroup)}`
         : exPurchOrgs.has(s(p.purchOrg) ?? '') ? `purch_org=${s(p.purchOrg)}`
-          : null;
+          : null);
     // The order's own org first, then the requisition it was raised from.
     const fromRequisition = excludedPrReason.get(`${s(p.prNo)}|${i(p.prItem)}`);
     const poExclusion = ownExclusion
@@ -842,6 +856,9 @@ export async function runTransform(
       orderIdr,
       deliverIdr,
       invoiceIdr,
+      // The PR the PO List names when that PR is not loaded (052).
+      isDangling ? s(p.prNo) : null,
+      isDangling ? i(p.prItem) : null,
     ]);
   }
 
@@ -1844,7 +1861,7 @@ const PO_COLS = [
   'delivery_days', 'delivery_vs_promise_days', 'is_retro_po', 'is_token_price', 'is_zero_price',
   'source_file_id', 'source_row', 'material_category', 'urgency', 'priority_label',
   'info_record', 'need_by_date', 'net_order_value_idr', 'still_deliver_val_idr',
-  'still_invoice_val_idr',
+  'still_invoice_val_idr', 'pr_ref_no', 'pr_ref_item',
 ] as const;
 
 const GR_COLS = [

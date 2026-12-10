@@ -1105,6 +1105,58 @@ ask infra for more RAM there (or fewer co-tenants). A recompute is lighter but n
 Sync → Rebuild** once so the precomputed flow chart's series names read "Outstanding". The chart already
 shows the new wording, because it builds the band labels itself.
 
+### 10x. Release of 10 Dec 2026 — feedback of 03 and 09 Dec
+
+**What changed:**
+- **PO lines with a PR the PR export does not carry.** On the 25 Sep data there are 1,091 such lines, 566
+  of them company JP, for which the PR List export has no requisition at all. The PO List's PR number is
+  now kept (`pr_ref_no` / `pr_ref_item`, migration 052) and shown in the Detail table's PR No and in the
+  drills, still marked ⛓. They are not Coupa POs: ask the SAP team to add company JP to the PR export.
+- **PR Created By** and **PO Created By** in the Detail table, named from the SAP Users list.
+- **PO Analysis: "# of PO per Purchasing PIC"**, PO documents per creating SAP user. The largest
+  creator is a background user (SAP System Administrator), which is what creates the Coupa-integrated
+  POs.
+- **Exclusion: PO numbers containing a text.** The default is `POTEMP` (SCPOTEMP, SCPOTEMP1), set in
+  Admin → Data Exclusions → Held POs and intercompany. Applied on the next recompute or load.
+- **Detail table column chooser:** grouped into tiles (Requisition, Approval & cycle, Order, Value &
+  price, Delivery & GR, Status & organisation, Coupa) with a search box. The tables that offer the Detail
+  columns use the same tiles.
+- **Row tint borders:** PO-No GR and the other status tints now draw their left border on the first
+  cell only, not between every column.
+- **Open Items:**
+  - documents beside lines on the headline and every card (e.g. "1,478 PRs", "2,685 POs");
+  - a card's name filters the backlog table below it;
+  - the backlog table gains "% of open" and, per stage (PR approval, Sourcing, PO approval, Delivery),
+    the open lines and their average age;
+  - the age bars use the requisition-flow colours;
+  - the rows table has **Show: Open items / All (incl. closed)**.
+- **All / Procurement / Project switch** in the filter bar:
+  - Project = the purchasing organisations in Admin → Rules (PRO2, PRO3 by default). A requisition is
+    Project by its own org, an order line by its own or its requisition's;
+  - it applies to every page, figure, drill and the Detail table, and was checked figure against rows
+    under both segments;
+  - **an org listed in Data Exclusions is not in the data**, so to use Project, remove PRO2 / PRO3 from
+    the exclusions and recompute.
+- **Admin → Rules** (new, admin only):
+  - **late delivery tolerance** (days, default 7). Vendor 360's OTD %, average late, the on-time vs late
+    chart and the on-time KPI now share it; that KPI used 0 days until now, so it rises;
+  - the Project purchasing organisations.
+- **Vendor 360 on-time vs late:** follows the filter bar and Item Category, sorts by most late lines /
+  late share / average late / most lines, and shows each vendor's average days late and main
+  categories.
+- **PR plan vs GR:**
+  - Detail columns **PR Delivery Date** and **GR vs PR Delivery (d)**;
+  - the existing E2E column is renamed "E2E: PR Date → GR (d)";
+  - PR Analysis gets the chart **"GR against the PR delivery plan"**;
+  - SAP copies the PR release date into its delivery date unless the requester sets one, and only
+    about 3% of PR items carry their own, so the chart says so.
+
+**Deploy:** the usual §10 BE and FE updates. **Migration 052** adds two columns to `core.fact_po_line`
+and runs at API start. Then:
+1. Admin → Data Exclusions → **Save exclusions & recompute** once, which fills the PR numbers and applies
+   POTEMP.
+2. Admin → SAP Data Sync → **Rebuild** once, for the new charts and the on-time KPI's tolerance.
+
 ## 11. Rollback
 
 **On the affected server:**

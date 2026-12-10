@@ -47,6 +47,7 @@ const JOINED_ALIAS: Record<string, { kind: FactKind; alias: string }> = {
   pr_po_price_variance: { kind: 'po_line', alias: 'pol.' },
   e2e_by_month: { kind: 'po_line', alias: 'pol.' },
   e2e_by_category: { kind: 'po_line', alias: 'pol.' },
+  pr_plan_vs_gr: { kind: 'po_line', alias: 'pol.' },
   single_source_spend_idr: { kind: 'po_line', alias: 'p.' },
   urgent_po_before_pr: { kind: 'po_line', alias: 'pol.' },
   pr_approval_lead_time: { kind: 'pr_item', alias: 'i.' },

@@ -20,6 +20,8 @@ export interface GlobalFilterState {
   year: string[];
   /** v1's "Show: All | Open Only | Complete (GR)" toggle. '' means All. */
   scope: '' | 'open' | 'complete';
+  /** All / Procurement / Project (10 Dec 2026). '' means All. */
+  segment?: '' | 'procurement' | 'project';
 }
 
 export const EMPTY_FILTER: GlobalFilterState = {
@@ -29,6 +31,7 @@ export const EMPTY_FILTER: GlobalFilterState = {
   monthKey: [],
   year: [],
   scope: '',
+  segment: '',
 };
 
 interface Option {
@@ -67,13 +70,14 @@ export function globalFilterQuery(f: GlobalFilterState): string {
   if (f.year.length) q.set('year', f.year.join(','));
   if (f.monthKey.length) q.set('monthKey', f.monthKey.join(','));
   if (f.scope) q.set('scope', f.scope);
+  if (f.segment) q.set('segment', f.segment);
   return q.toString();
 }
 
 export function activeFilterCount(f: GlobalFilterState): number {
   return (
     f.company.length + f.plant.length + f.purchOrg.length + f.year.length + f.monthKey.length
-    + (f.scope ? 1 : 0)
+    + (f.scope ? 1 : 0) + (f.segment ? 1 : 0)
   );
 }
 
@@ -201,6 +205,21 @@ export function GlobalFilterBar({
             className="gf-seg"
             aria-pressed={value.scope === v}
             onClick={() => onChange({ ...value, scope: v })}
+          >
+            {l}
+          </button>
+        ))}
+      </div>
+
+      {/* All / Procurement / Project (10 Dec 2026): Project = the purchasing
+          orgs set in Admin -> Rules (PRO2, PRO3 by default). */}
+      <div className="gf-scope" role="group" aria-label="Segment" title="Project = the Project purchasing organisations (Admin → Rules); Procurement = everything else">
+        {([['', 'All'], ['procurement', 'Procurement'], ['project', 'Project']] as const).map(([v, l]) => (
+          <button
+            key={v || 'all-seg'}
+            className="gf-seg"
+            aria-pressed={(value.segment ?? '') === v}
+            onClick={() => onChange({ ...value, segment: v })}
           >
             {l}
           </button>

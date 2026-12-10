@@ -12,6 +12,7 @@
  */
 
 import { AGE_BANDS as SHARED_AGE_BANDS, ageBandPredicateSql } from '@pct/rules';
+import { parseSegment, segmentSql } from './segment.js';
 import { query, queryOne } from '../../db/client.js';
 import { memo } from './cache.js';
 import {
@@ -51,8 +52,17 @@ export interface DetailColumn {
  * columns v2 can supply because it converts server-side.
  */
 export const DETAIL_COLUMNS: DetailColumn[] = [
-  { key: 'prNo',            label: 'PR No',                  sql: 'pr_no',               type: 'string', default: true,  sortable: true },
-  { key: 'prItem',          label: 'Item',                   sql: 'pr_item',             type: 'int',    default: true,  sortable: true },
+  // A PO line whose requisition is not in the PR export shows the PR the PO
+  // List names (052, 10 Dec 2026) instead of a blank; its ⛓ flag says the PR
+  // itself is not loaded.
+  {
+    key: 'prNo', label: 'PR No', expr: true, type: 'string', default: true, sortable: true,
+    sql: `COALESCE(d.pr_no, (SELECT _r.pr_ref_no FROM core.fact_po_line _r WHERE _r.dataset_version_id = d.dataset_version_id AND _r.po_no = d.po_no AND _r.po_item = d.po_item))`,
+  },
+  {
+    key: 'prItem', label: 'Item', expr: true, type: 'int', default: true, sortable: true,
+    sql: `COALESCE(d.pr_item, (SELECT _r.pr_ref_item FROM core.fact_po_line _r WHERE _r.dataset_version_id = d.dataset_version_id AND _r.po_no = d.po_no AND _r.po_item = d.po_item))`,
+  },
   { key: 'descr',           label: 'Desc',                   sql: 'descr',               type: 'string', default: true,  sortable: true },
   { key: 'company',         label: 'Company',                sql: 'company',             type: 'string', default: false, sortable: true },
   { key: 'companyFull',     label: 'Company Description',    sql: 'company_full',        type: 'string', default: false, sortable: true },
@@ -132,7 +142,20 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'delivDays',       label: 'Deliv(d)',               sql: 'deliv_days',          type: 'int',    default: false, sortable: true },
   { key: 'srcDays',         label: 'Src(d)',                 sql: 'src_days',            type: 'int',    default: false, sortable: true },
   { key: 'delvsgrDays',     label: 'DelvsGR(d)',             sql: 'delvsgr_days',        type: 'int',    default: false, sortable: true },
-  { key: 'e2eDays',         label: 'E2E(d)',                 sql: 'e2e_days',            type: 'int',    default: false, sortable: true },
+  // PR request date -> GR (the existing end-to-end), named for what it is.
+  { key: 'e2eDays',         label: 'E2E: PR Date → GR (d)',  sql: 'e2e_days',            type: 'int',    default: false, sortable: true },
+  // The PR's own delivery plan against the receipt (10 Dec 2026, feedback 09
+  // Dec). SAP copies the release date into it unless the requester sets one:
+  // on the 25 Sep data only 3% of PR items carry a date of their own, so a
+  // positive figure is mostly "received after the PR was released".
+  {
+    key: 'prDeliveryDate', label: 'PR Delivery Date', expr: true, type: 'date', default: false, sortable: true,
+    sql: `(SELECT _pd.deliv_date_raw FROM core.fact_pr_item _pd WHERE _pd.dataset_version_id = d.dataset_version_id AND _pd.pr_no = d.pr_no AND _pd.pr_item = d.pr_item)`,
+  },
+  {
+    key: 'grVsPrDeliveryDays', label: 'GR vs PR Delivery (d)', expr: true, type: 'int', default: false, sortable: true,
+    sql: `(d.gr_date - (SELECT _pd.deliv_date_raw FROM core.fact_pr_item _pd WHERE _pd.dataset_version_id = d.dataset_version_id AND _pd.pr_no = d.pr_no AND _pd.pr_item = d.pr_item))`,
+  },
   { key: 'wbs',             label: 'WBS',                    sql: 'wbs',                 type: 'string', default: false, sortable: true },
   // v2 additions: it converts server-side, so the value columns can be shown.
   { key: 'currencyCode',    label: 'Ccy',                    sql: 'currency_code',       type: 'string', default: false, sortable: true },
@@ -150,6 +173,16 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'purchOrg',        label: 'Purchasing Organization', sql: 'purch_org',          type: 'string', default: true,  sortable: true },
   { key: 'purchGroup',      label: 'Purch Grp',              sql: 'purch_group',         type: 'string', default: false, sortable: true },
   { key: 'requisitioner',   label: 'Requisitioner',          sql: 'requisitioner',       type: 'string', default: false, sortable: true },
+  // Who keyed the documents (10 Dec 2026, feedback 03 Dec): the SAP user, and
+  // the name from the SAP Users list where it is known.
+  {
+    key: 'prCreatedBy', label: 'PR Created By', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT (_c.created_by || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su WHERE _su.user_id = _c.created_by), ''), '')) FROM core.fact_pr_item _c WHERE _c.dataset_version_id = d.dataset_version_id AND _c.pr_no = d.pr_no AND _c.pr_item = d.pr_item)`,
+  },
+  {
+    key: 'poCreatedBy', label: 'PO Created By', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT (_c.created_by || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su WHERE _su.user_id = _c.created_by), ''), '')) FROM core.fact_po_line _c WHERE _c.dataset_version_id = d.dataset_version_id AND _c.po_no = d.po_no AND _c.po_item = d.po_item)`,
+  },
   // 028. The age of the row in the stage it is in — a PR still waiting ages on
   // the requisition, one that reached an order ages on the order. Added so the
   // Open Items stage cards' age figures can filter this table.
@@ -401,6 +434,8 @@ export interface DetailFilters {
    * split on it. Whitelisted like moneyState.
    */
   paidState?: string;
+  /** All / Procurement / Project (segment.ts, 10 Dec 2026). */
+  segment?: string;
   excludeSto?: boolean;
   includeDeleted?: boolean;
   onlyOpen?: boolean;
@@ -417,7 +452,7 @@ export interface DetailFilters {
  */
 export const DETAIL_QUERY_PARAMS = [
   'status', 'matCat', 'spendCategory', 'matGroup', 'plant', 'company', 'purchOrg', 'purchGroup',
-  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'oiStage', 'q', 'ageBand', 'moneyState', 'paidState', 'excludeSto', 'includeDeleted', 'onlyOpen',
+  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'oiStage', 'q', 'ageBand', 'moneyState', 'paidState', 'segment', 'excludeSto', 'includeDeleted', 'onlyOpen',
   'onlyDirectPo', 'onlyReleaseExempt', 'sort', 'dir',
 ] as const;
 
@@ -564,6 +599,7 @@ export function parseDetailQuery(q: Record<string, unknown>): {
     ageBand: q['ageBand'] === undefined ? undefined : String(q['ageBand']),
     moneyState: q['moneyState'] === undefined ? undefined : String(q['moneyState']),
     paidState: q['paidState'] === undefined ? undefined : String(q['paidState']),
+    segment: q['segment'] === undefined ? undefined : String(q['segment']),
     excludeSto: flag('excludeSto'),
     includeDeleted: flag('includeDeleted'),
     onlyOpen: flag('onlyOpen'),
@@ -757,6 +793,10 @@ function buildDetailWhere(
   }
   if (filters.moneyState && MONEY_STATE_SQL[filters.moneyState]) {
     where.push(`(${MONEY_STATE_SQL[filters.moneyState]})`);
+  }
+  {
+    const sg = parseSegment(filters.segment);
+    if (sg !== null) where.push(segmentSql('detail', 'd.', sg));
   }
   if (filters.paidState && PAID_STATE_SQL[filters.paidState]) {
     where.push(`(${PAID_STATE_SQL[filters.paidState]})`);

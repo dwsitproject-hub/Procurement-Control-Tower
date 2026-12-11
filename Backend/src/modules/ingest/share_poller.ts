@@ -27,8 +27,9 @@ import type { Feed } from '@pct/contracts';
 import { pool, query } from '../../db/client.js';
 import { loadRuleSnapshot } from '../admin/rules.js';
 import { loadEnv } from '../../config/env.js';
-import { resolveStorage } from '../../config/storage.js';
-import { runIngest } from './pipeline.js';
+import { insideStorage, resolveStorage, storageRoots } from '../../config/storage.js';
+import { runIngestIsolated } from './isolated.js';
+import { trackJob } from '../ops/watchdog.js';
 import {
   archiveBundle, archiveSummary, fileRowErrors, recordFiling,
   type ArchiveConfig, type ArchiveReport,
@@ -65,6 +66,8 @@ export const FEED_META: { feed: Feed; label: string; defaultPattern: string }[] 
   { feed: 'porg', label: 'Purchasing Orgs', defaultPattern: 'P Org*.csv' },
   { feed: 'matm', label: 'Material Master', defaultPattern: 'Mat group*.xlsx' },
   { feed: 'zuser', label: 'SAP Users', defaultPattern: 'zuser*.csv' },
+  // SAP down payments (25 Nov 2026), in the same folder as the PR/PO exports.
+  { feed: 'dp', label: 'Down Payments', defaultPattern: 'DP All*.XLSX' },
 ];
 
 export interface FeedConfig {
@@ -123,9 +126,15 @@ export async function loadShareConfig(): Promise<ShareConfig> {
 
   const feeds = FEED_META.map(({ feed, defaultPattern }) => {
     const f = (stored[feed] ?? {}) as Record<string, unknown>;
+    // Down payments (25 Nov 2026) land in the same folder as the PR/PO
+    // exports: until the panel saves a folder for them, they use the PR
+    // Report's folder rather than the storage root, which an installation that
+    // saved per-feed folders no longer reads.
+    const prPath = (stored['pr'] as Record<string, unknown> | undefined)?.['path'];
+    const fallback = feed === 'dp' && prPath !== undefined ? String(prPath) : defaultPath;
     return {
       feed,
-      path: String(f['path'] ?? defaultPath),
+      path: String(f['path'] ?? fallback),
       pattern: String(f['pattern'] ?? defaultPattern),
       slots: normaliseSlots(f['slots']),
     };
@@ -246,6 +255,11 @@ async function scanFeed(f: FeedConfig, settleSeconds: number): Promise<FeedScan>
     readable: false, chosen: null, others: [],
   };
 
+  // Checked here - not only when the setting is saved - so a value stored
+  // before this rule existed is refused at preview AND at pickup time.
+  if (!insideStorage(f.path)) {
+    return { ...base, error: `outside the storage folder (${storageRoots().join(', ')}) - not read` };
+  }
   try {
     await access(f.path, constants.R_OK);
   } catch (err) {
@@ -488,6 +502,29 @@ export async function archiveAfterRun(
 }
 
 /**
+ * Run `fn` holding the same advisory lock as the scheduled pickup, or return
+ * null at once when a load, an upload or a rebuild is already running. Manual
+ * Sync now, uploads and the mart rebuild used to run without it, so two of them
+ * could interleave (security review SEC-S-36).
+ */
+export async function withIngestLock<T>(fn: () => Promise<T>): Promise<T | null> {
+  const client = await pool.connect();
+  try {
+    const lock = await client.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock($1) AS ok`, [ADVISORY_LOCK_KEY]);
+    if (!lock.rows[0]?.ok) return null;
+    try {
+      return await fn();
+    } finally {
+      await client.query(`SELECT pg_advisory_unlock($1)`, [ADVISORY_LOCK_KEY]).catch(() => undefined);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+export const INGEST_LOCK_KEY = ADVISORY_LOCK_KEY;
+
+/**
  * One pass. Advisory-locked so overlapping ticks — or a manual sync at the same
  * moment — cannot ingest the same files twice.
  */
@@ -500,9 +537,9 @@ export async function runShareSync(_trigger: 'scheduled' | 'manual'): Promise<Sh
     );
     if (!lock.rows[0]?.ok) return { outcome: 'locked' };
 
-    const source = new PerFeedShareSource(cfg);
-    const out = await runIngest({ source, autoPublish: true });
-    const archive = await archiveAfterRun(source, out.outcome, 'batchId' in out ? out.batchId : null, cfg);
+    // In a worker thread (isolated.ts): the parse and transform must never
+    // block the API (production wedge, 25 Nov 2026).
+    const { out, archive, lastScan } = await runIngestIsolated({ kind: 'share' }, 'share pickup');
 
     const base = 'missing' in out ? `missing ${out.missing.join(',')}`
       : 'datasetVersionId' in out ? `v${out.datasetVersionId}`
@@ -511,11 +548,11 @@ export async function runShareSync(_trigger: 'scheduled' | 'manual'): Promise<Sh
       : 'filedBatchId' in out
         ? `filed by batch ${out.filedBatchId}, ${out.hoursAgo}h ago`
         : undefined;
-    const arch = archiveSummary(archive);
+    const arch = archive ? archiveSummary(archive) : undefined;
     return {
       outcome: out.outcome,
       missingReasons: 'missing' in out
-        ? diagnoseMissing(out.missing, source.lastScan, out.filesRead)
+        ? diagnoseMissing(out.missing, lastScan ?? [], out.filesRead)
         : undefined,
       detail: [base, arch].filter(Boolean).join(' · ') || undefined,
       batchId: 'batchId' in out && out.batchId !== null ? out.batchId : undefined,
@@ -553,22 +590,65 @@ export async function recentSlotRuns(limit = 20): Promise<Record<string, unknown
  * fired today, assemble the bundle and ingest once. All settings are re-read
  * each tick, so changes apply without a restart.
  */
+async function unmark(marked: { feed: Feed; slot: number; date: string }[]): Promise<void> {
+  for (const m of marked) {
+    await query(
+      `DELETE FROM ops.ingest_slot_run WHERE feed = $1 AND slot = $2 AND ran_on = $3 AND outcome = 'running'`,
+      [m.feed, m.slot, m.date],
+    );
+  }
+}
+
 export function startSharePoller(log: (msg: string) => void): void {
   if (pollerStarted) return;
   pollerStarted = true;
 
+  // After an exception the slots stay unmarked so the pickup is not lost - but
+  // retrying every minute re-read the whole bundle sixty times an hour. Back
+  // off instead: 2, 4, 8 ... up to 30 minutes (architecture review).
+  let errorStreak = 0;
+  let nextTryAt = 0;
   setInterval(() => {
     void (async () => {
+      if (Date.now() < nextTryAt) return;
+      // Not in the first minutes after a start: the cache warm runs then
+      // (BACKGROUND_START_DELAY_SECONDS, 26 Nov 2026).
+      if (process.uptime() < env.BACKGROUND_START_DELAY_SECONDS) return;
+      let marked: { feed: Feed; slot: number; date: string }[] = [];
       try {
         const cfg = await loadShareConfig();
         if (!cfg.enabled) return;
         const due = await dueSlots(cfg);
         if (due.length === 0) return;
 
-        const r = await runShareSync('scheduled');
-        // 'locked' means another run holds the lock; leave the slots unmarked
-        // so the next tick retries rather than losing the pickup.
-        if (r.outcome === 'locked') return;
+        /*
+         * The slots are marked BEFORE the run (26 Nov 2026). They used to be
+         * marked only after it, so a run that never finished - the process
+         * wedged, was restarted - left its slot due, and every start fired it
+         * again on the first tick: the production wedge repeated a minute
+         * after each restart. A run that dies now leaves 'running'; the files
+         * stay in the folder for the next slot or Sync now. A run that merely
+         * fails (an exception below, or 'locked') unmarks them for the retry.
+         */
+        const day = nowInZone(cfg.timezone).date;
+        marked = due.map((d) => ({ feed: d.feed, slot: d.slot, date: day }));
+        for (const m of marked) {
+          await query(
+            `INSERT INTO ops.ingest_slot_run (feed, slot, ran_on, outcome, detail)
+             VALUES ($1, $2, $3, 'running', 'started; a run that never finishes stays here')
+             ON CONFLICT (feed, slot, ran_on) DO NOTHING`,
+            [m.feed, m.slot, m.date],
+          );
+        }
+        log(`share sync: starting [${due.map((d) => `${d.feed}@${d.hhmm}`).join(' ')}]`);
+
+        const r = await trackJob('share sync', runShareSync('scheduled'));
+        // 'locked' means another run holds the lock; unmark the slots so the
+        // next tick retries rather than losing the pickup.
+        if (r.outcome === 'locked') {
+          await unmark(marked);
+          return;
+        }
 
         const label = due.map((d) => `${d.feed}@${d.hhmm}`).join(' ');
 
@@ -584,6 +664,7 @@ export function startSharePoller(log: (msg: string) => void): void {
             batchId: r.batchId,
             datasetVersionId: r.datasetVersionId,
             slots: label,
+            folders: [...new Set(cfg.feeds.map((f) => f.path))].join(', '),
           };
           if (FAILURE_OUTCOMES.has(r.outcome)) {
             const m = await ingestFailureBody(input);
@@ -608,10 +689,16 @@ export function startSharePoller(log: (msg: string) => void): void {
           at: new Date().toISOString(), outcome: r.outcome, detail: r.detail, slots: label,
         };
         log(`share sync (${r.outcome})${r.detail ? `: ${r.detail}` : ''} [${label}]`);
+        errorStreak = 0;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        lastResult = { at: new Date().toISOString(), outcome: 'error', detail: msg };
-        log(`share poller error: ${msg}`);
+        // A failure the process lived through: unmark, so the back-off retries.
+        await unmark(marked).catch(() => undefined);
+        errorStreak += 1;
+        const waitMin = Math.min(2 ** errorStreak, 30);
+        nextTryAt = Date.now() + waitMin * 60_000;
+        lastResult = { at: new Date().toISOString(), outcome: 'error', detail: `${msg} (next try in ${waitMin} min)` };
+        log(`share poller error: ${msg} - next try in ${waitMin} min`);
       }
     })();
   }, 60_000).unref();

@@ -20,6 +20,8 @@ export interface GlobalFilterState {
   year: string[];
   /** v1's "Show: All | Open Only | Complete (GR)" toggle. '' means All. */
   scope: '' | 'open' | 'complete';
+  /** All / Procurement / Project (10 Dec 2026). '' means All. */
+  segment?: '' | 'procurement' | 'project';
 }
 
 export const EMPTY_FILTER: GlobalFilterState = {
@@ -29,6 +31,7 @@ export const EMPTY_FILTER: GlobalFilterState = {
   monthKey: [],
   year: [],
   scope: '',
+  segment: '',
 };
 
 interface Option {
@@ -36,9 +39,14 @@ interface Option {
   label: string;
 }
 
+interface PlantOption extends Option {
+  /** The company codes this plant's lines carry. */
+  companies?: string[];
+}
+
 interface FilterOptions {
   company: Option[];
-  plant: Option[];
+  plant: PlantOption[];
   purchOrg: Option[];
   monthKey: Option[];
   year?: Option[];
@@ -62,13 +70,14 @@ export function globalFilterQuery(f: GlobalFilterState): string {
   if (f.year.length) q.set('year', f.year.join(','));
   if (f.monthKey.length) q.set('monthKey', f.monthKey.join(','));
   if (f.scope) q.set('scope', f.scope);
+  if (f.segment) q.set('segment', f.segment);
   return q.toString();
 }
 
 export function activeFilterCount(f: GlobalFilterState): number {
   return (
     f.company.length + f.plant.length + f.purchOrg.length + f.year.length + f.monthKey.length
-    + (f.scope ? 1 : 0)
+    + (f.scope ? 1 : 0) + (f.segment ? 1 : 0)
   );
 }
 
@@ -185,7 +194,7 @@ export function GlobalFilterBar({
   const count = activeFilterCount(value);
 
   return (
-    <div className="gf-bar" ref={barRef}>
+    <div className="gf-bar gf-bar--global" ref={barRef}>
       <span className="gf-label">Filters</span>
 
       {/* v1's per-page Show toggle, global here: recomputes every KPI/chart live. */}
@@ -202,10 +211,40 @@ export function GlobalFilterBar({
         ))}
       </div>
 
+      {/* All / Procurement / Project (10 Dec 2026): Project = the purchasing
+          orgs set in Admin -> Rules (PRO2, PRO3 by default). */}
+      <div className="gf-scope" role="group" aria-label="Segment" title="Project = the Project purchasing organisations (Admin → Rules); Procurement = everything else">
+        {([['', 'All'], ['procurement', 'Procurement'], ['project', 'Project']] as const).map(([v, l]) => (
+          <button
+            key={v || 'all-seg'}
+            className="gf-seg"
+            aria-pressed={(value.segment ?? '') === v}
+            onClick={() => onChange({ ...value, segment: v })}
+          >
+            {l}
+          </button>
+        ))}
+      </div>
+
       {DIMENSIONS.map((d) => {
+        // Company and Plant narrow each other (26 Nov 2026): with companies
+        // picked, Plant lists only their plants; with plants picked, Company
+        // lists only theirs. A value already selected always stays listed, so
+        // it can still be unticked.
+        const plantCompanies = (p: PlantOption) => p.companies ?? [];
         const options = d.key === 'monthKey' && value.year.length > 0
           ? opts.monthKey.filter((o) => value.year.includes(o.value.slice(0, 4)))
-          : opts[d.key];
+          : d.key === 'plant' && value.company.length > 0
+            ? opts.plant.filter((o) => value.plant.includes(o.value)
+              || plantCompanies(o).some((c) => value.company.includes(c)))
+            : d.key === 'company' && value.plant.length > 0
+              ? (() => {
+                const cos = new Set(opts.plant
+                  .filter((p) => value.plant.includes(p.value))
+                  .flatMap(plantCompanies));
+                return opts.company.filter((o) => value.company.includes(o.value) || cos.has(o.value));
+              })()
+              : opts[d.key];
         // A dimension with one value is hidden: filtering to the only value that
         // exists changes nothing, so the control would be a dead end. Company is
         // therefore invisible on a single-entity dataset and appears the moment a

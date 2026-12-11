@@ -38,14 +38,15 @@
  * PAST_SLA_DAYS is the one place that choice lives.
  */
 
-import { query } from '../../db/client.js';
+import { segmentSql } from './segment.js';
+import { query, queryOne } from '../../db/client.js';
 import {
-  DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeSql, type ScopeEntry,
+  DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeIsUnrestricted, scopeSql, type ScopeEntry,
 } from '../authz/scope.js';
 import {
   AGE_BANDS, AGE_LATE_DAYS, ageBandPredicateSql, ageLatePredicateSql,
 } from '@pct/rules';
-import { MONEY_STATE_SQL } from './detail.js';
+import { MONEY_STATE_SQL, PAID_STATE_SQL } from './detail.js';
 import { OPEN_STATUSES, type GlobalFilter } from './globalfilter.js';
 
 /** The age boundary this page reads "past SLA" at. See the header. */
@@ -91,8 +92,27 @@ export const OPEN_STAGES = OPEN_STATUSES.map((status) => {
   return { ...meta, status };
 });
 
-/** Every stage status, for the filter that reproduces the whole pipeline. */
-const ALL_STAGE_STATUSES = OPEN_STAGES.map((s) => s.status).join(',');
+/**
+ * Completed (GR) - the filter bar's "Complete (GR)" (11 Dec 2026, requested:
+ * the All / Open only / Complete (GR) toggle applies on this page too).
+ *
+ * The toggle's own definition, as globalfilter.ts writes it: complete =
+ * status 'Delivered'. Open only = the six open stages (OPEN_STATUSES); All =
+ * both. Deleted and fully reversed lines are in neither, as on every page.
+ */
+const COMPLETED_STAGE = {
+  key: 'completed', name: 'Completed (GR)', sub: 'Goods received in full', status: 'Delivered',
+};
+
+export type OpenItemsView = 'open' | 'complete' | 'all';
+
+/** The stages the page counts under the toggle, in card order. */
+function viewStages(view: OpenItemsView): { key: string; name: string; sub: string; status: string }[] {
+  return [
+    ...(view === 'complete' ? [] : OPEN_STAGES),
+    ...(view === 'open' ? [] : [COMPLETED_STAGE]),
+  ];
+}
 
 /** The priority values a click on the `standard` figure filters by. */
 const STANDARD_LABELS = ['03-Standard', '04-Planned'];
@@ -124,6 +144,9 @@ export interface StageRow {
   standardLabels: string[];
   /** The detail filter that reproduces THIS card's population. */
   detailFilter: Record<string, string>;
+  /** Distinct documents behind the lines (10 Dec 2026): PRs for a requisition stage, POs otherwise. */
+  docs?: number;
+  docUnit?: 'PR' | 'PO';
 }
 
 export interface CategoryRow {
@@ -136,6 +159,8 @@ export interface CategoryRow {
   oldest: number | null;
   bands: number[];
   detailFilter: Record<string, string>;
+  /** Per stage group: open lines and their average age (10 Dec 2026). */
+  stageAging: { key: string; label: string; lines: number; avgDays: number | null; statuses: string }[];
 }
 
 /**
@@ -201,11 +226,28 @@ export interface OpenItemsSummary {
    */
   categoryFilter: {
     applied: CategorySectionFilter;
-    options: Record<keyof CategorySectionFilter, { value: string; count: number }[]>;
+    options: Record<keyof CategorySectionFilter, { value: string; count: number; label?: string }[]>;
   };
   money: MoneyCards;
   totalOpen: number;
   totalPastSla: number;
+  /** Distinct requisitions and orders behind the open lines (10 Dec 2026). */
+  totalPrs: number;
+  totalPos: number;
+  /**
+   * The filter bar's All / Open only / Complete (GR) (11 Dec 2026): which
+   * lines the page counts. totalOpen stays the open lines; totalCompleted the
+   * completed ones (0 under Open only).
+   */
+  view: OpenItemsView;
+  totalCompleted: number;
+  /**
+   * The outstanding PR lines (not approved, approved with no PO) by the
+   * procurement team's follow-up status, and how many are blanket PRs
+   * (11 Dec 2026).
+   */
+  prFollowup: { key: string; label: string; lines: number; prs: number }[];
+  prBlanket: { lines: number; prs: number };
   /** The filter for "every open line this page counts". */
   detailFilter: Record<string, string>;
   /**
@@ -225,22 +267,58 @@ export interface OpenItemsSummary {
  * key, so the measures must not be allowed to differ between them — the desk
  * totals have to add up to the pipeline totals.
  */
-const MEASURES = `
+/**
+ * ageGate (11 Dec 2026): a condition the AGE measures - bands, past SLA, over
+ * late, oldest - also require. The category table counts completed lines too
+ * when the filter bar's toggle includes them, and a completed line's age is not
+ * backlog: gated, it adds to the line count and to no age figure.
+ */
+function measuresSql(ageGate: string | null = null): string {
+  const g = ageGate === null ? '' : `(${ageGate}) AND `;
+  return `
   count(*)::int                                                           AS n,
-${AGE_BANDS.map((b, i) => `  count(*) FILTER (WHERE ${ageBandPredicateSql('d.age_days', b.key)})::int AS b${i},`).join('\n')}
+${AGE_BANDS.map((b, i) => `  count(*) FILTER (WHERE ${g}${ageBandPredicateSql('d.age_days', b.key)})::int AS b${i},`).join('\n')}
   -- Past SLA is computed on its own now, not summed from the bands. The six
   -- bands (23 Sep 2026) have no boundary at 15 days, so the old trick of
   -- reading everything past the first band stopped meaning "past the approval
   -- line" and started meaning "older than a week".
-  count(*) FILTER (WHERE d.age_days > ${PAST_SLA_DAYS})::int               AS past_sla,
-  count(*) FILTER (WHERE ${ageLatePredicateSql('d.age_days')})::int        AS over_late,
-  max(d.age_days)::int                                                    AS oldest,
+  count(*) FILTER (WHERE ${g}d.age_days > ${PAST_SLA_DAYS})::int               AS past_sla,
+  count(*) FILTER (WHERE ${g}${ageLatePredicateSql('d.age_days')})::int        AS over_late,
+  (max(d.age_days) FILTER (WHERE ${g}true))::int                          AS oldest,
   count(*) FILTER (WHERE d.p_cat = '01-Emergency')::int                   AS emergency,
   count(*) FILTER (WHERE d.p_cat = '02-Urgent')::int                      AS urgent,
   count(*) FILTER (WHERE d.p_cat IN ('03-Standard','04-Planned'))::int    AS standard,
   count(*) FILTER (WHERE d.p_cat IS NULL
                       OR d.p_cat NOT IN ('01-Emergency','02-Urgent',
-                                         '03-Standard','04-Planned'))::int AS prio_unset`;
+                                         '03-Standard','04-Planned'))::int AS prio_unset,
+  -- The documents behind the lines (10 Dec 2026, feedback 09 Dec: "show the
+  -- number of PRs / POs beside the lines").
+  count(DISTINCT d.pr_no)::int                                            AS prs,
+  count(DISTINCT d.po_no)::int                                            AS pos`;
+}
+const MEASURES = measuresSql();
+
+/**
+ * Per-stage aging inside a category (10 Dec 2026, feedback 09 Dec): the open
+ * lines of each stage group, and how long they have waited on average.
+ * The groups follow the cards: PR approval, sourcing (approved, no PO), PO
+ * approval (pending or on hold), delivery (not or partly delivered).
+ */
+const STAGE_GROUPS: { key: string; label: string; statuses: string[] }[] = [
+  { key: 'prApproval', label: 'PR approval', statuses: ['Unapproved PR'] },
+  { key: 'sourcing', label: 'Sourcing', statuses: ['PR Approved-No PO'] },
+  { key: 'poApproval', label: 'PO approval', statuses: ['PO-Not Approved', 'HOLD PO'] },
+  { key: 'delivery', label: 'Delivery', statuses: ['PO-No GR', 'Partially Delivered'] },
+  // Shown only when the toggle includes completed lines (11 Dec 2026).
+  { key: 'completed', label: 'Completed (GR)', statuses: ['Delivered'] },
+];
+const STAGE_GROUP_MEASURES = STAGE_GROUPS.map((g) => {
+  const inG = `d.status IN (${g.statuses.map((x) => `'${x}'`).join(',')})`;
+  // Quoted: unquoted, Postgres lowercases the alias and sg_prApproval_n came
+  // back as sg_prapproval_n, so two of the four columns read as zero.
+  return `count(*) FILTER (WHERE ${inG})::int AS "sg_${g.key}_n",
+  round(avg(d.age_days) FILTER (WHERE ${inG}))::int AS "sg_${g.key}_avg"`;
+}).join(',\n  ');
 
 /**
  * The global filter, expressed against core.v_detail.
@@ -287,12 +365,16 @@ function detailFilterClause(
   // here at all. Named in the response rather than ignored in silence.
   // 030 put spend_category on the view, so this one IS applied now.
   add('d.spend_category', f.spendCategory);
+  // All / Procurement / Project (10 Dec 2026).
+  if (f.segment !== undefined) parts.push(segmentSql('detail', 'd.', f.segment));
   if ((f.sizeBand?.length ?? 0) > 0) ignored.push('PO size band');
+  if ((f.managedBy?.length ?? 0) > 0) ignored.push('HO/Site');
   // Both mean "delivered vs not", and every stage this page counts is already
   // not delivered: honouring them would either change nothing or empty the
   // page, and neither is what the reader asked for.
   if (f.delivered !== undefined) ignored.push('open/closed');
-  if (f.scope !== undefined) ignored.push('scope toggle');
+  // The scope toggle is NOT a clause here: it chooses the page's population,
+  // the stage statuses buildWhere counts (11 Dec 2026).
 
   return { sql: parts.length === 0 ? '' : ` AND ${parts.join(' AND ')}`, ignored };
 }
@@ -312,12 +394,13 @@ function buildWhere(
   scope: readonly ScopeEntry[],
   filter: GlobalFilter,
   /**
-   * false for the post-delivery cards, which count DELIVERED lines - the exact
-   * rows the five stages exclude. Everything else about the population is
-   * identical, which is the point of the flag: one place decides what "in
-   * scope for this page" means.
+   * The statuses the page counts: the open stages, the completed one, or both,
+   * as the filter bar's toggle says. null for the post-delivery cards, which
+   * count DELIVERED lines by their money state. Everything else about the
+   * population is identical: one place decides what "in scope for this page"
+   * means.
    */
-  openStagesOnly = true,
+  statuses: readonly string[] | null = OPEN_STAGES.map((x) => x.status),
 ): { sql: string; params: unknown[]; ignored: string[] } {
   const params: unknown[] = [versionId];
   // The VIEW's column names, as in detail.ts - see ScopeColumns.
@@ -326,8 +409,8 @@ function buildWhere(
   // the ones to filter on.
   const f = detailFilterClause(filter, params);
   let stage = '';
-  if (openStagesOnly) {
-    params.push(OPEN_STAGES.map((x) => x.status));
+  if (statuses !== null) {
+    params.push(statuses);
     stage = `
           AND d.status = ANY($${params.length})`;
   }
@@ -348,16 +431,28 @@ export interface CategorySectionFilter {
   plant: string[];
   prType: string[];
   poType: string[];
+  /**
+   * The cards of "Where the backlog sits" (19 Oct 2026): an open stage's
+   * STATUS ('Unapproved PR'...) or one of the two after-delivery states
+   * ('deliveredNotInvoiced', 'invoicedNotPaid'). Empty = the open stages, as
+   * the table has always counted.
+   */
+  stage: string[];
 }
 
-const SECTION_COL: Record<keyof CategorySectionFilter, string> = {
+/** The two after-delivery cards, which are states rather than statuses. */
+const MONEY_STAGES = ['deliveredNotInvoiced', 'invoicedNotPaid'] as const;
+
+type ColumnFilter = Exclude<keyof CategorySectionFilter, 'stage'>;
+
+const SECTION_COL: Record<ColumnFilter, string> = {
   plant: 'd.plant',
   prType: 'd.pr_doc_type',
   poType: 'd.po_doc_type',
 };
 
 /** The Detail Table parameter each section filter maps to (detail.ts). */
-const SECTION_DETAIL_PARAM: Record<keyof CategorySectionFilter, string> = {
+const SECTION_DETAIL_PARAM: Record<ColumnFilter, string> = {
   plant: 'plant',
   prType: 'prDocType',
   poType: 'poDocType',
@@ -368,9 +463,12 @@ export async function openItemsSummary(
   asOfDate: string,
   scope: readonly ScopeEntry[],
   filter: GlobalFilter,
-  section: CategorySectionFilter = { plant: [], prType: [], poType: [] },
+  section: CategorySectionFilter = { plant: [], prType: [], poType: [], stage: [] },
 ): Promise<OpenItemsSummary> {
-  const w = buildWhere(versionId, scope, filter);
+  const view: OpenItemsView = filter.scope === 'open' ? 'open' : filter.scope === 'complete' ? 'complete' : 'all';
+  const pageStages = viewStages(view);
+  const population = pageStages.map((s) => s.status);
+  const w = buildWhere(versionId, scope, filter, population);
 
   const rows = await query<Record<string, unknown>>(
     `SELECT d.status AS k, ${MEASURES}
@@ -379,7 +477,7 @@ export async function openItemsSummary(
   );
   const byStatus = new Map(rows.map((r) => [String(r['k']), r]));
 
-  const stages: StageRow[] = OPEN_STAGES.map((s) => {
+  const stages: StageRow[] = pageStages.map((s) => {
     const r = byStatus.get(s.status);
     const n = (k: string): number => Number(r?.[k] ?? 0);
     const bands = AGE_BANDS.map((_b, i) => n(`b${i}`));
@@ -400,7 +498,74 @@ export async function openItemsSummary(
       prioUnset: n('prio_unset'),
       standardLabels: STANDARD_LABELS,
       detailFilter: { status: s.status },
+      ...(s.status === 'Unapproved PR' || s.status === 'PR Approved-No PO'
+        ? { docs: n('prs'), docUnit: 'PR' as const }
+        : { docs: n('pos'), docUnit: 'PO' as const }),
     };
+  });
+  // The outstanding PRs by follow-up status (11 Dec 2026). Live: the status is
+  // app state, not part of the dataset.
+  const fuRows = await query<{ k: string; lines: number; prs: number; blanket_lines: number }>(
+    `SELECT COALESCE(f.status, 'none') AS k, count(*)::int AS lines, count(DISTINCT d.pr_no)::int AS prs,
+            count(*) FILTER (WHERE f.blanket)::int AS blanket_lines
+       FROM core.v_detail d LEFT JOIN app.pr_followup f ON f.pr_no = d.pr_no
+      WHERE ${w.sql} AND d.status IN ('Unapproved PR', 'PR Approved-No PO')
+      GROUP BY 1`,
+    w.params,
+  );
+  const blanketPrs = await queryOne<{ n: number }>(
+    `SELECT count(DISTINCT d.pr_no)::int AS n
+       FROM core.v_detail d JOIN app.pr_followup f ON f.pr_no = d.pr_no AND f.blanket
+      WHERE ${w.sql} AND d.status IN ('Unapproved PR', 'PR Approved-No PO')`,
+    w.params,
+  );
+  // The page's documents, counted once across stages (a PR can sit in two).
+  const [docTotals] = await query<{ prs: number; pos: number }>(
+    `SELECT count(DISTINCT d.pr_no)::int AS prs, count(DISTINCT d.po_no)::int AS pos
+       FROM core.v_detail d WHERE ${w.sql}`,
+    w.params,
+  );
+
+  /*
+   * "PO not delivered" as two cards (19 Nov 2026): ordered and not received,
+   * split by whether the PO has a payment - a Coupa payment, or since 25 Nov
+   * 2026 an SAP down payment (the "DP All" export, 051). Before the SAP file
+   * the split was structurally near zero: Coupa holds almost no DPs.
+   * The two cards add up to the one they replace, so every total on the page
+   * (and the category table's Stage filter, which keeps the one status) is
+   * unchanged.
+   */
+  const splitRows = await query<Record<string, unknown>>(
+    `SELECT (${PAID_STATE_SQL['paid']}) AS k, ${MEASURES}, count(DISTINCT d.po_no)::int AS pos
+       FROM core.v_detail d WHERE ${w.sql} AND d.status = 'PO-No GR' GROUP BY 1`,
+    w.params,
+  );
+  const cardStages: StageRow[] = stages.flatMap((st) => {
+    if (st.detailFilter['status'] !== 'PO-No GR') return [st];
+    return [false, true].map((paid) => {
+      const r = splitRows.find((x) => Boolean(x['k']) === paid);
+      const n = (k: string): number => Number(r?.[k] ?? 0);
+      return {
+        ...st,
+        key: paid ? 'po_not_delivered_paid' : 'po_not_delivered_no_dp',
+        name: paid ? 'PO not delivered — paid / DP' : 'PO not delivered — no DP',
+        sub: `${n('pos').toLocaleString('en-GB')} POs · `
+          + (paid ? 'SAP down payment or Coupa payment, no goods receipt'
+            : 'no SAP down payment or Coupa payment, no goods receipt'),
+        count: n('n'),
+        bands: AGE_BANDS.map((_b, i) => n(`b${i}`)),
+        pastSla: n('past_sla'),
+        overLate: n('over_late'),
+        oldest: r && r['oldest'] !== null && r['oldest'] !== undefined ? Number(r['oldest']) : null,
+        emergency: n('emergency'),
+        urgent: n('urgent'),
+        standard: n('standard'),
+        prioUnset: n('prio_unset'),
+        detailFilter: { status: 'PO-No GR', paidState: paid ? 'paid' : 'unpaid' },
+        docs: n('pos'),
+        docUnit: 'PO' as const,
+      };
+    });
   });
 
   // ── material categories ──────────────────────────────────────────────
@@ -416,10 +581,10 @@ export async function openItemsSummary(
   // It resolves through the Material Master, and a line that reached an order
   // takes fact_po_line.spend_category itself - the same column those charts
   // group by - so the two agree by construction rather than by review.
-  const dw = buildWhere(versionId, scope, filter);
+  const dw = buildWhere(versionId, scope, filter, population);
   // The options are counted before the section's own filters are added.
   const sectionOptions = {} as OpenItemsSummary['categoryFilter']['options'];
-  for (const k of Object.keys(SECTION_COL) as (keyof CategorySectionFilter)[]) {
+  for (const k of Object.keys(SECTION_COL) as ColumnFilter[]) {
     sectionOptions[k] = (await query<{ value: string; n: number }>(
       `SELECT ${SECTION_COL[k]} AS value, count(*)::int AS n
          FROM core.v_detail d WHERE ${dw.sql} AND ${SECTION_COL[k]} IS NOT NULL
@@ -427,17 +592,37 @@ export async function openItemsSummary(
       dw.params,
     )).map((x) => ({ value: x.value, count: x.n }));
   }
-  const catParams = [...dw.params];
-  let catSql = dw.sql;
-  for (const k of Object.keys(SECTION_COL) as (keyof CategorySectionFilter)[]) {
+  // Stages: chosen cards replace the default "every open stage". The two
+  // after-delivery cards count DELIVERED lines, so the base then widens to the
+  // page's whole population and the cards themselves select the rows.
+  const stageStatuses = section.stage.filter((x) => population.includes(x));
+  const stageMoney = section.stage.filter((x) => (MONEY_STAGES as readonly string[]).includes(x));
+  const stageOn = stageStatuses.length + stageMoney.length > 0;
+  const cw = stageOn ? buildWhere(versionId, scope, filter, null) : dw;
+  const catParams = [...cw.params];
+  let catSql = cw.sql;
+  if (stageOn) {
+    const ors: string[] = [];
+    if (stageStatuses.length > 0) {
+      catParams.push(stageStatuses);
+      ors.push(`d.status = ANY($${catParams.length})`);
+    }
+    for (const m of stageMoney) ors.push(`(${MONEY_STATE_SQL[m]})`);
+    catSql += ` AND (${ors.join(' OR ')})`;
+  }
+  for (const k of Object.keys(SECTION_COL) as ColumnFilter[]) {
     if (section[k].length === 0) continue;
     catParams.push(section[k]);
     catSql += ` AND ${SECTION_COL[k]} = ANY($${catParams.length})`;
   }
+  // Completed lines count as lines, not as backlog age - unless the reader
+  // picked an after-delivery card, whose rows ARE delivered lines.
+  const catGate = stageMoney.length > 0 ? null : `d.status <> 'Delivered'`;
   const categories = await query<Record<string, unknown>>(
     `SELECT COALESCE(NULLIF(d.spend_category, ''), '(none)') AS desk,
             COALESCE(NULLIF(d.spend_category, ''), '(no spend category)') AS label,
-            ${MEASURES}
+            ${measuresSql(catGate)},
+            ${STAGE_GROUP_MEASURES}
        FROM core.v_detail d
       WHERE ${catSql}
       GROUP BY 1, 2
@@ -447,9 +632,14 @@ export async function openItemsSummary(
   // Carried into every click from the table, so the rows opened are the rows
   // the table counted.
   const sectionDetail: Record<string, string> = {};
-  for (const k of Object.keys(SECTION_COL) as (keyof CategorySectionFilter)[]) {
+  for (const k of Object.keys(SECTION_COL) as ColumnFilter[]) {
     if (section[k].length > 0) sectionDetail[SECTION_DETAIL_PARAM[k]] = section[k].join(',');
   }
+  // With stages chosen, a click opens THOSE stages' rows: the Detail Table's
+  // oiStage filter reads the same values with the same OR.
+  const stageDetail: Record<string, string> = stageOn
+    ? { oiStage: [...stageStatuses, ...stageMoney].join(',') }
+    : { status: population.join(',') };
 
   // ── after delivery: money still in flight ────────────────────────────
   //
@@ -460,7 +650,7 @@ export async function openItemsSummary(
   // past-SLA figure, the oldest line and the priority split are computed for
   // these two exactly as they are for the five above - one definition, seven
   // cards.
-  const mw = buildWhere(versionId, scope, filter, false);
+  const mw = buildWhere(versionId, scope, filter, null);
   const moneyRows = await query<Record<string, unknown>>(
     `SELECT 'deliveredNotInvoiced' AS k, ${MEASURES},
             sum(d.still_invoice_val_idr) AS value_idr
@@ -484,7 +674,9 @@ export async function openItemsSummary(
    * coverage note is better than a fabricated one.
    */
   let coupaCoverage: CoupaCoverage | null = null;
-  try {
+  // A company-wide count: not shown to a reader whose data scope is part of
+  // the data (11 Dec 2026 - Open Items is open to plant-scoped Store users).
+  if (scopeIsUnrestricted(scope)) try {
     const [cov] = await query<Record<string, unknown>>(
       `SELECT count(*)::int AS unpaid,
               count(*) FILTER (WHERE EXISTS (
@@ -544,6 +736,8 @@ export async function openItemsSummary(
       prioUnset: n('prio_unset'),
       standardLabels: STANDARD_LABELS,
       detailFilter: { moneyState: key },
+      docs: n('pos'),
+      docUnit: 'PO',
       valueIdr: r?.['value_idr'] === null || r?.['value_idr'] === undefined
         ? null : Number(r['value_idr']),
       note: meta.note,
@@ -555,11 +749,12 @@ export async function openItemsSummary(
     pastSlaDays: PAST_SLA_DAYS,
     lateDays: AGE_LATE_DAYS,
     bands: AGE_BANDS.map((b) => ({ key: b.key, label: b.label })),
-    stages,
+    stages: cardStages,
     categories: categories.map((r) => ({
       desk: String(r['desk']),
       label: String(r['label']),
-      open: Number(r['n']),
+      // Open lines: the completed ones have their own column (11 Dec 2026).
+      open: Number(r['n']) - (catGate === null ? 0 : Number(r['sg_completed_n'] ?? 0)),
       overLate: Number(r['over_late']),
       oldest: r['oldest'] === null ? null : Number(r['oldest']),
       bands: AGE_BANDS.map((_b, i) => Number(r[`b${i}`] ?? 0)),
@@ -567,17 +762,53 @@ export async function openItemsSummary(
       // with no material category is reported and left unclickable.
       detailFilter: (r['desk'] === '(none)'
         ? {}
-        : { status: ALL_STAGE_STATUSES, spendCategory: String(r['desk']), ...sectionDetail }) as Record<string, string>,
+        : { ...stageDetail, spendCategory: String(r['desk']), ...sectionDetail }) as Record<string, string>,
+      // The columns of the stages the toggle shows.
+      stageAging: STAGE_GROUPS.filter((g) => g.statuses.some((x) => population.includes(x))).map((g) => ({
+        key: g.key,
+        label: g.label,
+        lines: Number(r[`sg_${g.key}_n`] ?? 0),
+        avgDays: r[`sg_${g.key}_avg`] === null || r[`sg_${g.key}_avg`] === undefined ? null : Number(r[`sg_${g.key}_avg`]),
+        statuses: g.statuses.join(','),
+      })),
     })),
-    categoryFilter: { applied: section, options: sectionOptions },
+    categoryFilter: {
+      applied: section,
+      options: {
+        ...sectionOptions,
+        // The eight cards, in their order on the page, with the card's count.
+        stage: [
+          ...stages.map((s2) => ({ value: s2.detailFilter['status']!, label: s2.name, count: s2.count })),
+          { value: 'deliveredNotInvoiced', label: moneyCard('deliveredNotInvoiced').name,
+            count: moneyCard('deliveredNotInvoiced').count },
+          { value: 'invoicedNotPaid', label: moneyCard('invoicedNotPaid').name,
+            count: moneyCard('invoicedNotPaid').count },
+        ],
+      },
+    },
     money: {
       deliveredNotInvoiced: moneyCard('deliveredNotInvoiced'),
       invoicedNotPaid: moneyCard('invoicedNotPaid'),
       coupaCoverage,
     },
-    totalOpen: stages.reduce((a, s) => a + s.count, 0),
-    totalPastSla: stages.reduce((a, s) => a + s.pastSla, 0),
-    detailFilter: { status: ALL_STAGE_STATUSES },
+    // Open lines only: a completed line is not open, and its age is not backlog.
+    totalOpen: stages.filter((s) => s.key !== COMPLETED_STAGE.key).reduce((a, s) => a + s.count, 0),
+    totalPastSla: stages.filter((s) => s.key !== COMPLETED_STAGE.key).reduce((a, s) => a + s.pastSla, 0),
+    view,
+    totalCompleted: stages.find((s) => s.key === COMPLETED_STAGE.key)?.count ?? 0,
+    totalPrs: docTotals?.prs ?? 0,
+    totalPos: docTotals?.pos ?? 0,
+    prFollowup: (['need_info', 'on_hold', 'proceed', 'none'] as const).map((k) => {
+      const r = fuRows.find((x) => x.k === k);
+      return {
+        key: k,
+        label: k === 'need_info' ? 'Need Info' : k === 'on_hold' ? 'On hold' : k === 'proceed' ? 'Proceed' : 'No status',
+        lines: r?.lines ?? 0,
+        prs: r?.prs ?? 0,
+      };
+    }),
+    prBlanket: { lines: fuRows.reduce((a, x) => a + x.blanket_lines, 0), prs: blanketPrs?.n ?? 0 },
+    detailFilter: { status: population.join(',') },
     filterIgnored: w.ignored,
   };
 }

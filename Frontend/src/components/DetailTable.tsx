@@ -1,9 +1,13 @@
+import { groupColumns } from '../lib/detailGroups';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, downloadFile } from '../lib/api';
 import { ScrollFrame } from './ScrollFrame';
+import { FOLLOWUP_STATUS_LABEL, PrFollowupModal } from './PrFollowupModal';
 import {
   FLAG_META, STATUS_PILL, agingClass, formatCell, formatNumber, moneyCellText, rowClass,
 } from '../lib/format';
+import { Lbl } from '../lib/labels';
+import { hubTrack } from '../lib/hub';
 
 /** v1's AW per-column aging warn thresholds (amber above, red above 2x). */
 const AGE_WARN: Record<string, number> = {
@@ -37,6 +41,8 @@ interface Column {
 interface Facet {
   value: string;
   count: number;
+  /** "CODE — Name" where the code has a name (plant). */
+  label?: string;
 }
 
 interface DetailResponse {
@@ -90,17 +96,30 @@ const FILTER_LABELS: Record<MultiKey, string> = {
 const ADDED_DEFAULTS = ['poDeliveryDate'];
 
 /** The filter bar's dimensions the table follows (the global filter, 7 Oct 2026). */
-const GLOBAL_KEYS = ['company', 'plant', 'purchOrg', 'year', 'monthKey'] as const;
+const GLOBAL_KEYS = ['company', 'plant', 'purchOrg', 'year', 'monthKey', 'segment'] as const;
 const GLOBAL_LABELS: Record<(typeof GLOBAL_KEYS)[number], string> = {
-  company: 'Company', plant: 'Plant', purchOrg: 'Purch Org', year: 'Year', monthKey: 'Month',
+  company: 'Company', plant: 'Plant', purchOrg: 'Purch Org', year: 'Year', monthKey: 'Month', segment: 'Segment',
 };
 
-const NUMERIC = new Set(['int', 'number', 'money', 'pct']);
+const NUMERIC = new Set(['int', 'number', 'money', 'price', 'pct']);
+
+/** The Open Items card names, for the Stages chip. */
+const STAGE_LABEL: Record<string, string> = {
+  'Unapproved PR': 'PR not approved',
+  'PR Approved-No PO': 'PR approved, no PO',
+  'PO-Not Approved': 'PO pending approval',
+  'HOLD PO': 'PO on hold',
+  'PO-No GR': 'PO not delivered',
+  'Partially Delivered': 'PO partly delivered',
+  deliveredNotInvoiced: 'PO delivered, not invoiced',
+  invoicedNotPaid: 'PO invoiced, not paid',
+};
 
 export function DetailTable({
   initial,
   initialLabel,
   globalQuery,
+  extraColumns,
 }: {
   /** Pre-applied filters from a drill handoff ("Open in Detail tab", G1.2). */
   initial?: Record<string, string>;
@@ -114,6 +133,12 @@ export function DetailTable({
    * bar's, since that is the more specific choice.
    */
   globalQuery?: string;
+  /**
+   * Columns this view adds for its own figure (26 Nov 2026: DP Amount and DP
+   * Date on the Open Items "paid / DP" rows). Shown at the end; never saved
+   * into the reader's own column layout.
+   */
+  extraColumns?: string[];
 } = {}) {
   const init = initial ?? {};
   const listOf = (k: string): string[] | undefined =>
@@ -153,7 +178,21 @@ export function DetailTable({
    * every row in the dataset.
    */
   const [moneyState, setMoneyState] = useState(init['moneyState'] ?? '');
+  /** Open Items' split "PO not delivered" cards (19 Nov 2026): 'paid' | 'unpaid'. */
+  const [paidState, setPaidState] = useState(init['paidState'] ?? '');
+  /**
+   * Open Items stages, from the backlog table's Stages filter (19 Oct 2026):
+   * open statuses and/or after-delivery states, OR'd by the server. Carried
+   * as it arrives - a chip shows it and clears it.
+   */
+  const [oiStage, setOiStage] = useState(init['oiStage'] ?? '');
   const [excludeSto, setExcludeSto] = useState(init['excludeSto'] === 'true');
+  /** PR follow-up status and blanket filters (11 Dec 2026). */
+  const [followup, setFollowup] = useState(init['followup'] ?? '');
+  const [blanket, setBlanket] = useState(init['blanket'] ?? '');
+  /** The PR whose follow-up panel is open, and a refetch after it changes. */
+  const [fuPr, setFuPr] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [onlyOpen, setOnlyOpen] = useState(init['onlyOpen'] === 'true');
   const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' } | null>(null);
@@ -162,6 +201,8 @@ export function DetailTable({
   const [exporting, setExporting] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
   const savedRef = useRef(false);
+  /** The column chooser's search (10 Dec 2026). */
+  const [colQuery, setColQuery] = useState('');
   const dragKey = useRef<string | null>(null);
   const [dragOver, setDragOver] = useState<string | null>(null);
 
@@ -222,7 +263,11 @@ export function DetailTable({
     if (debounced.trim() !== '') q.set('q', debounced.trim());
     if (ageBand) q.set('ageBand', ageBand);
     if (moneyState) q.set('moneyState', moneyState);
+    if (paidState) q.set('paidState', paidState);
+    if (oiStage) q.set('oiStage', oiStage);
     if (excludeSto) q.set('excludeSto', 'true');
+    if (followup) q.set('followup', followup);
+    if (blanket) q.set('blanket', blanket);
     if (includeDeleted) q.set('includeDeleted', 'true');
     if (onlyOpen) q.set('onlyOpen', 'true');
     if (sort) {
@@ -230,7 +275,7 @@ export function DetailTable({
       q.set('dir', sort.dir);
     }
     return q.toString();
-  }, [globalParams, filters, debounced, ageBand, moneyState, excludeSto, includeDeleted, onlyOpen, sort]);
+  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, followup, blanket, oiStage, excludeSto, includeDeleted, onlyOpen, sort]);
 
   const queryString = useMemo(
     () => `${filterQuery}${filterQuery ? '&' : ''}limit=${pageSize}&facets=true`,
@@ -240,7 +285,7 @@ export function DetailTable({
   // Any filter/sort/page-size change restarts at page 1.
   useEffect(() => {
     setPage(0);
-  }, [globalParams, filters, debounced, ageBand, moneyState, excludeSto, includeDeleted, onlyOpen, sort, pageSize]);
+  }, [globalParams, filters, debounced, ageBand, moneyState, paidState, followup, blanket, oiStage, excludeSto, includeDeleted, onlyOpen, sort, pageSize]);
 
   useEffect(() => {
     let cancelled = false;
@@ -266,7 +311,7 @@ export function DetailTable({
     };
     // `visible` deliberately excluded: changing columns must not refetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryString, page]);
+  }, [queryString, page, reloadTick]);
 
   const persistLayout = useCallback((cols: string[]) => {
     if (!savedRef.current) return;
@@ -286,6 +331,17 @@ export function DetailTable({
       persistLayout(next);
       return next;
     });
+  };
+
+  /**
+   * Back to the default view (26 Nov 2026): the reader's saved layout is
+   * cleared, so the table follows the defaults again, including later ones.
+   */
+  const resetLayout = () => {
+    if (!data) return;
+    knownRef.current = null;
+    setVisible(data.columns.filter((c) => c.default).map((c) => c.key));
+    void api.put('/api/v1/me/preferences/detail_table_layout', { value: null }).catch(() => undefined);
   };
 
   // Drag a header onto another to move it there. The `visible` array IS the
@@ -331,6 +387,7 @@ export function DetailTable({
       q.set('cols', cols.join(','));
       const r = await downloadFile(`/api/v1/detail/export.xlsx?${q.toString()}`, 'pct-detail.xlsx');
       const rows = r.rows ?? 0;
+      hubTrack('report_exported', { source: 'detail_table', format: 'xlsx', rows });
       setExportNote(
         r.total !== null && r.total > rows
           ? `Downloaded ${r.filename} — ${formatNumber(rows)} of ${formatNumber(r.total)} rows. `
@@ -356,7 +413,10 @@ export function DetailTable({
     setFilters({});
     setSearch('');
     setAgeBand('');
+    setOiStage('');
     setExcludeSto(false);
+    setFollowup('');
+    setBlanket('');
     setIncludeDeleted(false);
     setOnlyOpen(false);
   };
@@ -366,20 +426,25 @@ export function DetailTable({
     (debounced.trim() ? 1 : 0) +
     (ageBand ? 1 : 0) +
     (moneyState ? 1 : 0) +
+    (paidState ? 1 : 0) +
+    (oiStage ? 1 : 0) +
     (excludeSto ? 1 : 0) +
+    (followup ? 1 : 0) +
+    (blanket ? 1 : 0) +
     (includeDeleted ? 1 : 0) +
     (onlyOpen ? 1 : 0);
 
   const shown = useMemo(() => {
     if (!data || !visible) return [];
     const byKey = new Map(data.columns.map((c) => [c.key, c]));
-    return visible.map((k) => byKey.get(k)).filter((c): c is Column => c !== undefined);
-  }, [data, visible]);
+    const keys = [...visible, ...(extraColumns ?? []).filter((k) => !visible.includes(k))];
+    return keys.map((k) => byKey.get(k)).filter((c): c is Column => c !== undefined);
+  }, [data, visible, extraColumns]);
 
   if (error) {
     return (
       <div className="panel">
-        <h2>Detail table</h2>
+        <h2><Lbl>Detail table</Lbl></h2>
         <p className="err">{error}</p>
       </div>
     );
@@ -418,6 +483,32 @@ export function DetailTable({
             />
             Include deleted
           </label>
+          {/* PR follow-up (11 Dec 2026): the procurement team's status and blanket mark. */}
+          <select
+            className="ly-swap"
+            value={followup}
+            aria-label="PR follow-up status"
+            title="The procurement team's follow-up status on the PR"
+            onChange={(e) => setFollowup(e.target.value)}
+          >
+            <option value="">Follow-up: any</option>
+            <option value="need_info">Need Info</option>
+            <option value="on_hold">On hold</option>
+            <option value="proceed">Proceed</option>
+            <option value="need_info,on_hold">Need Info or On hold</option>
+            <option value="none">No status</option>
+          </select>
+          <select
+            className="ly-swap"
+            value={blanket}
+            aria-label="Blanket PR"
+            title="Blanket PRs, as marked by the procurement team"
+            onChange={(e) => setBlanket(e.target.value)}
+          >
+            <option value="">Blanket: any</option>
+            <option value="yes">Blanket PRs</option>
+            <option value="no">Not blanket</option>
+          </select>
           <span style={{ flex: 1 }} />
           {activeFilterCount > 0 && (
             <button className="dt-btn" onClick={clearFilters}>
@@ -458,6 +549,13 @@ export function DetailTable({
           </p>
         )}
 
+        {oiStage && (
+          <p className="note dt-agechip">
+            Stages: <strong>{oiStage.split(',').map((v) => STAGE_LABEL[v] ?? v).join(', ')}</strong>{' '}
+            <button className="dt-btn" onClick={() => setOiStage('')}>clear</button>
+          </p>
+        )}
+
         {moneyState && (
           <p className="note dt-agechip">
             State: <strong>
@@ -469,6 +567,24 @@ export function DetailTable({
           </p>
         )}
 
+        {followup && (
+          <p className="note dt-agechip">
+            PR follow-up: <strong>
+              {followup.split(',').map((x) => (x === 'none' ? 'No status' : FOLLOWUP_STATUS_LABEL[x as keyof typeof FOLLOWUP_STATUS_LABEL] ?? x)).join(' or ')}
+            </strong>{' '}
+            <button className="dt-btn" onClick={() => setFollowup('')}>clear</button>
+          </p>
+        )}
+
+        {paidState && (
+          <p className="note dt-agechip">
+            Payment: <strong>
+              {paidState === 'paid' ? 'paid or DP recorded in Coupa' : 'no payment or DP in Coupa'}
+            </strong>{' '}
+            <button className="dt-btn" onClick={() => setPaidState('')}>clear</button>
+          </p>
+        )}
+
         {exportNote && (
           <p className={exportNote.startsWith('Export failed') ? 'err' : 'note'} style={{ marginTop: '.5rem' }}>
             {exportNote}
@@ -477,14 +593,24 @@ export function DetailTable({
 
         {chooserOpen && data && (
           <div className="dt-chooser">
-            {/* SAP columns first, then Coupa's as their own group: they come
-                from a different system, live rather than from the published
-                version, and the reader should be able to see which is which. */}
-            {[false, true].map((coupa) => (
-              <div key={String(coupa)} className={coupa ? 'dt-chooser-group dt-chooser-coupa' : 'dt-chooser-group'}>
-                {coupa && <span className="dt-chooser-title">From Coupa (live)</span>}
-                {data.columns.filter((c) => Boolean(c.coupa) === coupa).map((c) => (
-                  <label key={c.key} className={coupa ? 'dt-chip dt-chip-coupa' : 'dt-chip'}>
+            {/* Grouped into tiles with a search (10 Dec 2026): 70-odd columns
+                in one run of checkboxes were hard to find. Coupa's stay their
+                own group - a different system, live rather than versioned. */}
+            <input
+              type="search"
+              className="dt-search tt-chooser-q"
+              placeholder="Find a column…"
+              value={colQuery}
+              onChange={(e) => setColQuery(e.target.value)}
+              aria-label="Find a column"
+            />
+            <div className="dt-chooser-tiles">
+            {groupColumns(data.columns.filter((c) => colQuery.trim() === ''
+              || c.label.toLowerCase().includes(colQuery.trim().toLowerCase()))).map((g) => (
+              <div key={g.id} className={g.id === 'coupa' ? 'dt-chooser-group dt-chooser-tile dt-chooser-coupa' : 'dt-chooser-group dt-chooser-tile'}>
+                <span className="dt-chooser-title">{g.title}</span>
+                {g.cols.map((c) => (
+                  <label key={c.key} className={g.id === 'coupa' ? 'dt-chip dt-chip-coupa' : 'dt-chip'}>
                     <input
                       type="checkbox"
                       checked={visible?.includes(c.key) ?? false}
@@ -495,6 +621,12 @@ export function DetailTable({
                 ))}
               </div>
             ))}
+            </div>
+            <div className="dt-chooser-group">
+              <button type="button" className="dt-btn" onClick={resetLayout} title="Your column order and choice are yours alone; this goes back to the default view">
+                Reset to default columns
+              </button>
+            </div>
           </div>
         )}
 
@@ -518,7 +650,7 @@ export function DetailTable({
                           checked={active.includes(o.value)}
                           onChange={() => toggleFilter(key, o.value)}
                         />
-                        {o.value} <span className="muted">({formatNumber(o.count)})</span>
+                        {o.label ?? o.value} <span className="muted">({formatNumber(o.count)})</span>
                       </label>
                     ))}
                   </div>
@@ -618,6 +750,25 @@ export function DetailTable({
                     </td>
                     {shown.map((c) => {
                       const v = r[c.key];
+                      // PR No opens the PR's follow-up panel (11 Dec 2026).
+                      if (c.key === 'prNo' && v) {
+                        return (
+                          <td key={c.key}>
+                            <button
+                              type="button"
+                              className="dt-link"
+                              title="PR follow-up: status, blanket mark, comments"
+                              onClick={() => setFuPr(String(v))}
+                            >
+                              {String(v)}
+                            </button>
+                          </td>
+                        );
+                      }
+                      if (c.key === 'prFollowup' && v) {
+                        const cl = v === 'Need Info' ? 'fu-need' : v === 'On hold' ? 'fu-hold' : 'fu-ok';
+                        return <td key={c.key}><span className={`fu-pill ${cl}`}>{String(v)}</span></td>;
+                      }
                       // v1's status pill, colour-coded per lifecycle state.
                       if (c.key === 'status' && v) {
                         return (
@@ -673,6 +824,14 @@ export function DetailTable({
                         return (
                           <td key={c.key} className="num">
                             {moneyCellText(Number(v))} <span className="dd-ccy">{ccy}</span>
+                          </td>
+                        );
+                      }
+                      // A price in the document currency carries the line's currency.
+                      if (c.type === 'price') {
+                        return (
+                          <td key={c.key} className="num">
+                            {formatCell(v, 'price', c.currency ?? (r['currencyCode'] as string | undefined))}
                           </td>
                         );
                       }
@@ -733,6 +892,13 @@ export function DetailTable({
           </div>
         )}
       </div>
+      {fuPr && (
+        <PrFollowupModal
+          prNo={fuPr}
+          onClose={() => setFuPr(null)}
+          onChanged={() => setReloadTick((t) => t + 1)}
+        />
+      )}
     </>
   );
 }

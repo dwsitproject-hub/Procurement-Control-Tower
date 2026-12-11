@@ -9,6 +9,8 @@
  */
 
 import { buildFilterClause, type GlobalFilter } from './globalfilter.js';
+import { vendorTypePredicate, type VendorType } from './vendortype.js';
+import { LATE_TOL_SQL, lateToleranceDays } from './latetolerance.js';
 import { query, queryOne } from '../../db/client.js';
 import { spendCategoryWithPlantSql } from '@pct/rules';
 import { mintScopedQuery, scopeSql, type ScopeEntry } from '../authz/scope.js';
@@ -40,6 +42,41 @@ const PRI_SPEND_CAT = spendCategoryWithPlantSql(
   'pri.material_code', 'pri.material_group', 'pri.plant',
 );
 const POL_SPEND_CAT = `COALESCE(pol.spend_category, '(unmapped)')`;
+
+/**
+ * Order quantity in a common unit (26 Nov 2026, the explorer's Quantity):
+ * mass G/KG/MT/TO/TON in KG and volume ML/L/KL/M3 in L - the conversion the
+ * unit-price trend uses - and any other unit as ordered.
+ */
+const QTY_UNIT = `upper(COALESCE(pol.order_unit, ''))`;
+const QTY_FACTOR = `(CASE ${QTY_UNIT} WHEN 'MT' THEN 1000.0 WHEN 'TO' THEN 1000.0 WHEN 'TON' THEN 1000.0
+  WHEN 'G' THEN 0.001 WHEN 'KL' THEN 1000.0 WHEN 'M3' THEN 1000.0 WHEN 'ML' THEN 0.001 ELSE 1.0 END)`;
+const QTY_BASE = `(CASE WHEN ${QTY_UNIT} IN ('MT','TO','TON','KG','G') THEN 'KG'
+  WHEN ${QTY_UNIT} IN ('KL','M3','L','ML') THEN 'L' ELSE NULLIF(${QTY_UNIT}, '') END)`;
+
+/** Factor to a line's base unit (KG / L), and the base itself, for any unit expression. */
+const unitFactorSql = (u: string): string => `(CASE upper(${u}) WHEN 'MT' THEN 1000.0 WHEN 'TO' THEN 1000.0 WHEN 'TON' THEN 1000.0
+  WHEN 'G' THEN 0.001 WHEN 'KL' THEN 1000.0 WHEN 'M3' THEN 1000.0 WHEN 'ML' THEN 0.001 ELSE 1.0 END)`;
+const unitBaseSql = (u: string): string => `(CASE WHEN upper(${u}) IN ('MT','TO','TON','KG','G') THEN 'KG'
+  WHEN upper(${u}) IN ('KL','M3','L','ML') THEN 'L' ELSE upper(${u}) END)`;
+
+/**
+ * Goods received, in the PO line's ORDER unit (26 Nov 2026, the popups' GR
+ * Quantity). receipt_qty_net sums the postings in their unit of ENTRY, which
+ * for ~1% of lines is not the order unit (a PO in MT received in KG, a PU
+ * service received in its real unit) - shown raw it made Outstanding wildly
+ * negative. Mass and volume postings are converted to the order unit; a
+ * posting in a unit that does not convert falls back to SAP's own count,
+ * ordered minus "still to be delivered", which is in the order unit.
+ */
+const GR_QTY_ORDER_UNIT = `(SELECT CASE
+    WHEN count(*) = 0 THEN pol.receipt_qty_net
+    WHEN bool_and(${unitBaseSql('COALESCE(g.unit_of_entry, pol.order_unit)')} = ${unitBaseSql('pol.order_unit')})
+      THEN round(sum(g.signed_qty * ${unitFactorSql('COALESCE(g.unit_of_entry, pol.order_unit)')}) / ${unitFactorSql('pol.order_unit')}, 3)
+    ELSE pol.order_qty - pol.still_deliver_qty END
+   FROM core.fact_gr_posting g
+  WHERE g.dataset_version_id = pol.dataset_version_id AND g.po_no = pol.po_no
+    AND g.po_item = pol.po_item AND g.counts_as_receipt)`;
 
 const OPEN_STATUSES = `('Unapproved PR','PR Approved-No PO','PO-Not Approved','HOLD PO','PO-No GR','Partially Delivered')`;
 
@@ -99,9 +136,9 @@ const VENDOR_SORT: Record<string, string> = {
   materials: 'count(DISTINCT pol.material_code)',
   areas: 'count(DISTINCT pol.plant)',
   otdPct: `(count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7))::numeric
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL}))::numeric
            / NULLIF(count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL), 0)`,
-  avgDaysLate: 'avg(pol.receipt_date - pol.delivery_date) FILTER (WHERE pol.receipt_date > pol.delivery_date)',
+  avgDaysLate: `avg(pol.receipt_date - pol.delivery_date) FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL})`,
   openExposureUsd: 'sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0)',
   openExposureIdr: 'sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0)',
 };
@@ -158,10 +195,10 @@ export async function vendorList(
             count(DISTINCT pol.material_code)::int AS materials,
             count(DISTINCT pol.plant)::int AS areas,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7)::int AS otd_num,
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS otd_num,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL)::int AS otd_den,
             avg(pol.receipt_date - pol.delivery_date)
-              FILTER (WHERE pol.receipt_date > pol.delivery_date) AS avg_late,
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}) AS avg_late,
             sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_usd,
             sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_idr,
             -- Supplier master is current state, not a versioned fact, so it is
@@ -214,10 +251,19 @@ export async function vendorDetail(
   versionId: number,
   scope: readonly ScopeEntry[],
   vendorCode: string,
+  filter: GlobalFilter = {},
 ): Promise<Record<string, unknown> | null> {
-  const { where, params } = scoped(versionId, scope, 'pol');
+  const s0 = scoped(versionId, scope, 'pol');
+  const params = s0.params;
   params.push(vendorCode);
   const vp = `$${params.length}`;
+  const tolDays = await lateToleranceDays();
+  // The page's filter bar applies here too, as it does in Category 360: the
+  // vendor list showed 2026 figures while this popup showed all time
+  // (functional test FT-25, 12 Nov 2026). Every query below shares this WHERE.
+  const gfc = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  params.push(...gfc.params);
+  const where = `${s0.where}${gfc.sql}`;
 
   const bio = await queryOne<{
     vendor_name: string; po_count: number; line_count: number; spend_usd: number | null;
@@ -239,10 +285,10 @@ export async function vendorDetail(
             min(pol.document_date)::text AS first_seen,
             max(pol.document_date)::text AS last_seen,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
-                             AND pol.receipt_date <= pol.delivery_date + 7)::int AS otd_num,
+                             AND pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS otd_num,
             count(*) FILTER (WHERE pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL)::int AS otd_den,
             avg(pol.receipt_date - pol.delivery_date)
-              FILTER (WHERE pol.receipt_date > pol.delivery_date) AS avg_late,
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}) AS avg_late,
             sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_usd,
             sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_idr,
             sum(pol.still_invoice_val_usd)
@@ -309,11 +355,11 @@ export async function vendorDetail(
   const poHistory = await query<Record<string, unknown>>(
     `SELECT pol.po_no AS "poNo", pol.po_item AS "poItem", pol.document_date AS "documentDate",
             left(pol.short_text, 60) AS "shortText", pol.order_qty AS "orderQty",
-            pol.order_unit AS "orderUnit", pol.unit_price AS "unitPrice", pol.price_unit AS "priceUnit",
+            pol.order_unit AS "orderUnit", pol.net_order_value / NULLIF(pol.order_qty, 0) AS "unitPrice", pol.price_unit AS "priceUnit",
             pol.currency_code AS "currencyCode", pol.net_order_value AS "netOrderValue",
             pol.net_order_value_usd AS "netOrderValueUsd",
             pol.net_order_value_idr AS "netOrderValueIdr", pol.status, pol.receipt_date AS "receiptDate",
-            pol.gr_completion_pct AS "grCompletionPct",
+            pol.gr_completion_pct AS "grCompletionPct", ${GR_QTY_ORDER_UNIT} AS "grQty",
             pol.is_sto AS "_sto", pol.is_token_price AS "_token", pol.release_exempt AS "_exempt"
        FROM core.fact_po_line pol
       WHERE ${where} AND pol.vendor_code = ${vp}
@@ -340,13 +386,13 @@ export async function vendorDetail(
   const deliveryAging = await query<{ bucket: string; ord: number; n: number }>(
     `SELECT CASE
               WHEN pol.receipt_date <= pol.delivery_date THEN 'Early / on-time'
-              WHEN pol.receipt_date <= pol.delivery_date + 7 THEN '1-7d (grace)'
+              WHEN pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL} THEN 'within tolerance'
               WHEN pol.receipt_date <= pol.delivery_date + 14 THEN '8-14d late'
               WHEN pol.receipt_date <= pol.delivery_date + 30 THEN '15-30d late'
               ELSE '>30d late' END AS bucket,
             min(CASE
               WHEN pol.receipt_date <= pol.delivery_date THEN 1
-              WHEN pol.receipt_date <= pol.delivery_date + 7 THEN 2
+              WHEN pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL} THEN 2
               WHEN pol.receipt_date <= pol.delivery_date + 14 THEN 3
               WHEN pol.receipt_date <= pol.delivery_date + 30 THEN 4
               ELSE 5 END) AS ord,
@@ -428,7 +474,7 @@ export async function vendorDetail(
       materialsSupplied: bio.materials,
       areasServed: bio.areas,
       otdPct: bio.otd_den > 0 ? Math.round((bio.otd_num / bio.otd_den) * 1000) / 10 : null,
-      otdCaveat: 'On-time = receipt within 7 days of the PO delivery date (EINDT). EINDT equals the document date on 37.4% of all lines, so treat as indicative.',
+      otdCaveat: `On-time = receipt within ${tolDays} day${tolDays === 1 ? '' : 's'} of the PO delivery date (EINDT; the tolerance is set in Admin → Rules). EINDT equals the document date on 37.4% of all lines, so treat as indicative.`,
       avgDaysLate: bio.avg_late === null ? null : Math.round(Number(bio.avg_late) * 10) / 10,
       openExposureUsd: bio.open_usd,
       openExposureIdr: bio.open_idr,
@@ -601,8 +647,14 @@ export async function vendorPivotMaterials(
   versionId: number,
   scope: readonly ScopeEntry[],
   vendorCode: string,
+  /** The page's filters, Item Category included (27 Nov 2026), so a row expands to what it counted. */
+  filter: GlobalFilter = {},
 ): Promise<Record<string, unknown>[]> {
-  const { where, params } = scoped(versionId, scope, 'pol');
+  const s0 = scoped(versionId, scope, 'pol');
+  const params = s0.params;
+  const gfc = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  params.push(...gfc.params);
+  const where = `${s0.where}${gfc.sql}`;
   params.push(vendorCode);
   const rows = await query<{
     code: string | null; descr: string | null; mk: string; usd: number | null; unrated: number;
@@ -632,23 +684,46 @@ export async function vendorPivotMaterials(
 }
 
 /** v1's all-vendors On-Time vs Late stacked chart (grace +7d, GR vs EINDT). */
+/**
+ * The order of the on-time / late chart (10 Dec 2026, feedback 09 Dec: "sort
+ * by most late, and show the average late"). Whitelisted: the request picks a
+ * key, never SQL.
+ */
+const OTD_SORT: Record<string, string> = {
+  lines: 'count(*) DESC',
+  late: '"late" DESC, count(*) DESC',
+  latePct: '"late"::numeric / NULLIF(count(*), 0) DESC, "late" DESC',
+  avgLate: '"avgLateDays" DESC NULLS LAST, "late" DESC',
+};
+
 export async function vendorOtdChart(
   versionId: number,
   scope: readonly ScopeEntry[],
   limit: number,
+  /** The page's filters, Item Category included (10 Dec 2026). */
+  filter: GlobalFilter = {},
+  sort = 'lines',
 ): Promise<Record<string, unknown>[]> {
-  const { where, params } = scoped(versionId, scope, 'pol');
+  const s0 = scoped(versionId, scope, 'pol');
+  const params = s0.params;
+  const gfc = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  params.push(...gfc.params);
   params.push(limit);
   return query(
     `SELECT pol.vendor_code AS "vendorCode", max(pol.vendor_name) AS "vendorName",
-            count(*) FILTER (WHERE pol.receipt_date <= pol.delivery_date + 7)::int AS "onTime",
-            count(*) FILTER (WHERE pol.receipt_date > pol.delivery_date + 7)::int AS "late"
+            count(*) FILTER (WHERE pol.receipt_date <= pol.delivery_date + ${LATE_TOL_SQL})::int AS "onTime",
+            count(*) FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL})::int AS "late",
+            -- Days past the PO delivery date, over the lines counted late.
+            round(avg(pol.receipt_date - pol.delivery_date)
+              FILTER (WHERE pol.receipt_date > pol.delivery_date + ${LATE_TOL_SQL}), 1)::float AS "avgLateDays",
+            -- The categories the vendor's lines here belong to, most lines first.
+            (array_agg(DISTINCT pol.spend_category) FILTER (WHERE pol.spend_category IS NOT NULL))[1:3] AS "categories"
        FROM core.fact_po_line pol
-      WHERE ${where} AND NOT pol.is_sto AND NOT pol.is_deleted
+      WHERE ${s0.where}${gfc.sql} AND NOT pol.is_sto AND NOT pol.is_deleted
         AND pol.receipt_date IS NOT NULL AND pol.delivery_date IS NOT NULL
         AND pol.vendor_code IS NOT NULL
       GROUP BY pol.vendor_code
-      ORDER BY count(*) DESC
+      ORDER BY ${OTD_SORT[sort] ?? OTD_SORT['lines']}
       LIMIT $${params.length}`,
     params,
   );
@@ -656,29 +731,133 @@ export async function vendorOtdChart(
 
 // ─────────────────────────────────────────────────────────── material detail
 
+/**
+ * Unit price by month for the top six series (26 Nov 2026), one helper for the
+ * Material 360 and Category 360 popups. `by` picks the series: the vendors, or
+ * the plants that bought. Each point also lists the OTHER side for the hover
+ * (the plants that bought from that vendor that month, or the vendors a plant
+ * bought from).
+ *
+ * The price basis is the Material 360's (v1's material-360 trend, fixed): the
+ * per-line IDR equivalent over the quantity converted to the dominant base unit
+ * (mass G/KG/MT -> KG, volume ML/L/KL/M3 -> L); lines in another unit, without
+ * an IDR equivalent, STO or token-priced are left out and the caller counts
+ * what was charted. Monthly point = sum(value) / sum(base qty).
+ */
+type PricePoint = {
+  code: string | null; name: string | null; mk: string; price: number | null;
+  n: number; base: string; qty: number | null; others: string[] | null;
+};
+async function unitPriceByMonth(where: string, params: unknown[], by: 'vendor' | 'plant'): Promise<PricePoint[]> {
+  const key = by === 'vendor' ? 'vendor_code' : 'plant';
+  const name = by === 'vendor' ? 'vendor_name' : 'plant_label';
+  const other = by === 'vendor' ? 'plant_label' : 'vendor_label';
+  return query<PricePoint>(
+    `WITH l AS (
+       SELECT pol.vendor_code, pol.vendor_name, pol.plant, pol.document_date,
+              pol.plant || COALESCE(' — ' || NULLIF(dp.plant_name, pol.plant), '') AS plant_label,
+              CASE WHEN COALESCE(pol.vendor_name, '') = '' THEN pol.vendor_code
+                   ELSE pol.vendor_name END AS vendor_label,
+              pol.net_order_value_idr AS val, pol.order_qty AS q,
+              upper(COALESCE(pol.order_unit,'')) AS u
+         FROM core.fact_po_line pol
+         LEFT JOIN core.dim_plant dp ON dp.plant = pol.plant
+        WHERE ${where}
+          AND pol.net_order_value_idr > 0 AND NOT pol.is_sto AND NOT pol.is_token_price
+          AND pol.order_qty > 0 AND pol.document_date IS NOT NULL),
+     conv AS (
+       SELECT l.*, l.${key} AS k, l.${name} AS kname, l.${other} AS other,
+              CASE u WHEN 'MT' THEN 1000.0 WHEN 'TO' THEN 1000.0 WHEN 'TON' THEN 1000.0
+                     WHEN 'KG' THEN 1.0 WHEN 'G' THEN 0.001
+                     WHEN 'KL' THEN 1000.0 WHEN 'M3' THEN 1000.0 WHEN 'L' THEN 1.0 WHEN 'ML' THEN 0.001
+                     ELSE 1.0 END AS f,
+              CASE WHEN u IN ('MT','TO','TON','KG','G') THEN 'KG'
+                   WHEN u IN ('KL','M3','L','ML') THEN 'L'
+                   ELSE u END AS base
+         FROM l),
+     dom AS (SELECT base FROM conv GROUP BY base ORDER BY count(*) DESC, base LIMIT 1),
+     c2 AS (SELECT conv.* FROM conv JOIN dom ON conv.base = dom.base),
+     t6 AS (SELECT k FROM c2 GROUP BY 1 ORDER BY sum(val) DESC NULLS LAST LIMIT 6)
+     SELECT c2.k AS code, max(c2.kname) AS name,
+            to_char(c2.document_date,'YYYY-MM') AS mk,
+            sum(c2.val) / NULLIF(sum(c2.q * c2.f), 0) AS price,
+            count(*)::int AS n, max(c2.base) AS base,
+            sum(c2.q * c2.f) AS qty,
+            array_agg(DISTINCT c2.other) FILTER (WHERE c2.other IS NOT NULL) AS others
+       FROM c2 JOIN t6 ON t6.k IS NOT DISTINCT FROM c2.k
+      GROUP BY c2.k, 3 ORDER BY 3`,
+    [...params],
+  );
+}
+
+/** A unitPriceByMonth point in the shape the popups' PriceTrend reads. */
+const priceRow = (by: 'vendor' | 'plant') => (x: PricePoint) => ({
+  vendorCode: x.code, vendorName: x.name, monthKey: x.mk, unitPrice: x.price, lines: x.n,
+  // In the base unit the price is per (KG, L, ...), so quantity and price agree.
+  qty: x.qty === null ? null : Number(x.qty), uom: x.base,
+  ...(by === 'vendor' ? { plants: x.others ?? [] } : { vendors: x.others ?? [] }),
+});
+
 export async function materialDetail(
   versionId: number,
   scope: readonly ScopeEntry[],
   materialCode: string,
+  /**
+   * The popup's own Plant filter (19 Oct 2026). Empty = every plant, as the
+   * popup always showed. Every figure below narrows with it; the plant list
+   * offered does not, so a second plant can be added.
+   */
+  plants: readonly string[] = [],
+  /** The popup's Vendor Type filter (19 Nov 2026): Local = LN…, Import = IN…. */
+  vendorType: VendorType | null = null,
+  /**
+   * The opening page's filter bar (20 Nov 2026), as vendorDetail took it for
+   * FT-25: a material clicked in a 2026 Vendor 360 or Category 360 row opened on
+   * all-time figures, so the popup disagreed with the row it came from.
+   */
+  filter: GlobalFilter = {},
 ): Promise<Record<string, unknown> | null> {
-  const { where, params } = scoped(versionId, scope, 'pol');
+  const s0 = scoped(versionId, scope, 'pol');
+  const params = s0.params;
   params.push(materialCode);
   const mp = `$${params.length}`;
+  const gfc = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  params.push(...gfc.params);
+  s0.where = `${s0.where}${gfc.sql}`;
+
+  const plantOptions = await query<{ plant: string; plant_name: string; n: number }>(
+    `SELECT pol.plant, COALESCE(max(dp.plant_name), pol.plant) AS plant_name, count(*)::int AS n
+       FROM core.fact_po_line pol
+       LEFT JOIN core.dim_plant dp ON dp.plant = pol.plant
+      WHERE ${s0.where} AND pol.material_code = ${mp} AND pol.plant IS NOT NULL
+      GROUP BY pol.plant ORDER BY 3 DESC, 1`,
+    params,
+  );
+  let where = s0.where;
+  if (plants.length > 0) {
+    params.push([...plants]);
+    where += ` AND pol.plant = ANY($${params.length})`;
+  }
+  if (vendorType !== null) where += ` AND ${vendorTypePredicate('pol.vendor_code', vendorType)}`;
 
   const head = await queryOne<{
     descr: string; grp: string | null; cat: string | null; lines: number; vendors: number;
     qty: number | null; usd: number | null; idr: number | null; avg_price: number | null;
+    uom: string | null; units: number;
   }>(
     `SELECT left(max(pol.short_text), 80) AS descr, max(pol.material_group) AS grp,
             max(${POL_SPEND_CAT}) AS cat, count(*)::int AS lines,
-            count(DISTINCT pol.vendor_code)::int AS vendors, sum(pol.order_qty) AS qty,
+            count(DISTINCT pol.vendor_code)::int AS vendors, sum(pol.order_qty * ${QTY_FACTOR}) AS qty,
+            min(${QTY_BASE}) AS uom, count(DISTINCT ${QTY_BASE})::int AS units,
             sum(pol.net_order_value_usd) AS usd, sum(pol.net_order_value_idr) AS idr,
             avg(pol.unit_price) FILTER (WHERE NOT pol.is_sto AND NOT pol.is_token_price AND pol.unit_price > 0) AS avg_price
        FROM core.fact_po_line pol
       WHERE ${where} AND pol.material_code = ${mp}`,
     params,
   );
-  if (!head || head.lines === 0) return null;
+  // 404 only when the material has no lines in scope at all; a popup filter
+  // (plant, vendor type) that empties it shows an empty popup, not "not found".
+  if (!head || (head.lines === 0 && plantOptions.length === 0)) return null;
 
   // Monthly average unit price (v1's ch-mx-price). Document currency mix would
   // corrupt an average, so this is computed on IDR lines only and says so.
@@ -700,40 +879,11 @@ export async function materialDetail(
   // above a per-KG vendor. v2 converts mass (G/KG/MT) and volume (ML/L/KL/M3)
   // units to the material's dominant base; lines in an incomparable unit are
   // excluded and counted. Monthly point = sum(value)/sum(qty), v1's ratio.
-  const priceByVendor = await query<{
-    code: string | null; name: string | null; mk: string; price: number | null;
-    n: number; base: string;
-  }>(
-    `WITH l AS (
-       SELECT pol.vendor_code, pol.vendor_name, pol.document_date,
-              pol.net_order_value_idr AS val, pol.order_qty AS q,
-              upper(COALESCE(pol.order_unit,'')) AS u
-         FROM core.fact_po_line pol
-        WHERE ${where} AND pol.material_code = ${mp}
-          AND pol.net_order_value_idr > 0 AND NOT pol.is_sto AND NOT pol.is_token_price
-          AND pol.order_qty > 0 AND pol.document_date IS NOT NULL),
-     conv AS (
-       SELECT *,
-              CASE u WHEN 'MT' THEN 1000.0 WHEN 'TO' THEN 1000.0 WHEN 'TON' THEN 1000.0
-                     WHEN 'KG' THEN 1.0 WHEN 'G' THEN 0.001
-                     WHEN 'KL' THEN 1000.0 WHEN 'M3' THEN 1000.0 WHEN 'L' THEN 1.0 WHEN 'ML' THEN 0.001
-                     ELSE 1.0 END AS f,
-              CASE WHEN u IN ('MT','TO','TON','KG','G') THEN 'KG'
-                   WHEN u IN ('KL','M3','L','ML') THEN 'L'
-                   ELSE u END AS base
-         FROM l),
-     dom AS (SELECT base FROM conv GROUP BY base ORDER BY count(*) DESC, base LIMIT 1),
-     c2 AS (SELECT conv.* FROM conv JOIN dom ON conv.base = dom.base),
-     v6 AS (SELECT vendor_code, max(vendor_name) AS vendor_name, sum(val) AS amt
-              FROM c2 GROUP BY 1 ORDER BY amt DESC NULLS LAST LIMIT 6)
-     SELECT c2.vendor_code AS code, max(v6.vendor_name) AS name,
-            to_char(c2.document_date,'YYYY-MM') AS mk,
-            sum(c2.val) / NULLIF(sum(c2.q * c2.f), 0) AS price,
-            count(*)::int AS n, max(c2.base) AS base
-       FROM c2 JOIN v6 ON v6.vendor_code = c2.vendor_code
-      GROUP BY c2.vendor_code, 3 ORDER BY 3`,
-    [...params],
-  );
+  const matWhere = `${where} AND pol.material_code = ${mp}`;
+  const [priceByVendor, priceByPlant] = await Promise.all([
+    unitPriceByMonth(matWhere, params, 'vendor'),
+    unitPriceByMonth(matWhere, params, 'plant'),
+  ]);
 
   const vendorShare = await query<{ code: string | null; name: string | null; usd: number | null; n: number }>(
     `SELECT pol.vendor_code AS code, max(pol.vendor_name) AS name,
@@ -757,10 +907,11 @@ export async function materialDetail(
   const poHistory = await query<Record<string, unknown>>(
     `SELECT pol.po_no AS "poNo", pol.po_item AS "poItem", pol.document_date AS "documentDate",
             pol.vendor_name AS "vendorName", pol.order_qty AS "orderQty", pol.order_unit AS "orderUnit",
-            pol.unit_price AS "unitPrice", pol.price_unit AS "priceUnit",
+            pol.net_order_value / NULLIF(pol.order_qty, 0) AS "unitPrice", pol.price_unit AS "priceUnit",
             pol.currency_code AS "currencyCode", pol.net_order_value AS "netOrderValue",
             pol.net_order_value_usd AS "netOrderValueUsd",
             pol.net_order_value_idr AS "netOrderValueIdr", pol.status, pol.receipt_date AS "receiptDate",
+            ${GR_QTY_ORDER_UNIT} AS "grQty",
             pol.is_sto AS "_sto", pol.is_token_price AS "_token", pol.release_exempt AS "_exempt"
        FROM core.fact_po_line pol
       WHERE ${where} AND pol.material_code = ${mp}
@@ -776,7 +927,9 @@ export async function materialDetail(
     kpis: {
       lineCount: head.lines,
       vendorCount: head.vendors,
-      totalQty: head.qty,
+      // In KG / L where the units convert, as the explorer's Quantity (26 Nov 2026).
+      totalQty: head.units > 1 ? null : head.qty,
+      totalQtyUom: head.units > 1 ? 'mixed units' : head.uom,
       spendUsd: head.usd,
       spendIdr: head.idr,
       avgUnitPrice: head.avg_price === null ? null : Math.round(Number(head.avg_price) * 100) / 100,
@@ -784,9 +937,10 @@ export async function materialDetail(
       soleSource: head.vendors === 1,
     },
     priceHistory: priceHistory.map((x) => ({ monthKey: x.mk, avgUnitPrice: x.avg_price, lines: x.n })),
-    priceByVendor: priceByVendor.map((x) => ({
-      vendorCode: x.code, vendorName: x.name, monthKey: x.mk, unitPrice: x.price, lines: x.n,
-    })),
+    priceByVendor: priceByVendor.map(priceRow('vendor')),
+    // The same trend by the plants that bought (26 Nov 2026), for the toggle.
+    priceByPlant: priceByPlant.map(priceRow('plant')),
+    vendorType,
     priceBasis: {
       baseUnit: priceByVendor[0]?.base ?? null,
       // Lines whose unit cannot be converted to the dominant base (or without
@@ -797,6 +951,258 @@ export async function materialDetail(
     areaShare: areaShare.map((x) => ({ plant: x.plant, plantName: x.plant_name, usd: x.usd, lines: x.n })),
     poHistory: decorate(poHistory),
     caps: { poHistory: 200 },
+    plantOptions: plantOptions.map((x) => ({ value: x.plant, label: `${x.plant} ${x.plant_name === x.plant ? '' : x.plant_name}`.trim(), count: x.n })),
+  };
+}
+
+// ─────────────────────────────────────────────────────────── category detail
+
+/**
+ * Category 360 (19 Oct 2026): one spend category, drawn like the Material 360
+ * popup, opened from the Material Group page's category charts and summary.
+ *
+ * Population: the category's PO lines, STO and deleted lines excluded - the
+ * basis of the "Item Category by Amount Spend" bars and of the summary's stage
+ * averages. The category is the line's own (the column 020 materialised), as
+ * on both charts. The PR-item figures use the summary's own rule (the
+ * requisition's material, PRI_SPEND_CAT) so they equal its Items / Open.
+ *
+ * `filter` is the page's filter bar with the popup's Plant choice already
+ * folded into its plants; `optionsFilter` is the filter bar alone, which the
+ * plant list is counted under so choosing one plant still offers the others.
+ */
+export async function categoryDetail(
+  versionId: number,
+  scope: readonly ScopeEntry[],
+  category: string,
+  filter: GlobalFilter = {},
+  optionsFilter: GlobalFilter = filter,
+  /** The popup's Vendor Type filter (19 Nov 2026): Local = LN…, Import = IN…. */
+  vendorType: VendorType | null = null,
+): Promise<Record<string, unknown> | null> {
+  const lineWhere = (f: GlobalFilter): { where: string; params: unknown[] } => {
+    const s0 = scoped(versionId, scope, 'pol');
+    s0.params.push(category);
+    let where = `${s0.where} AND ${POL_SPEND_CAT} = $${s0.params.length} AND NOT pol.is_sto AND NOT pol.is_deleted`;
+    if (vendorType !== null) where += ` AND ${vendorTypePredicate('pol.vendor_code', vendorType)}`;
+    const gf = buildFilterClause(f, 'po_line', 'pol.', s0.params.length + 1);
+    s0.params.push(...gf.params);
+    where += gf.sql;
+    return { where, params: s0.params };
+  };
+  const { where, params } = lineWhere(filter);
+
+  const head = await queryOne<{
+    lines: number; pos: number; vendors: number; materials: number; plants: number;
+    usd: number | null; idr: number | null; unrated: number;
+    open_usd: number | null; open_idr: number | null;
+    avg_src: number | null; avg_poa: number | null; avg_dlt: number | null; avg_e2e: number | null;
+  }>(
+    `SELECT count(*)::int AS lines, count(DISTINCT pol.po_no)::int AS pos,
+            count(DISTINCT pol.vendor_code)::int AS vendors,
+            count(DISTINCT pol.material_code)::int AS materials,
+            count(DISTINCT pol.plant)::int AS plants,
+            sum(pol.net_order_value_usd) AS usd, sum(pol.net_order_value_idr) AS idr,
+            count(*) FILTER (WHERE pol.net_order_value_usd IS NULL)::int AS unrated,
+            sum(pol.still_deliver_val_usd) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_usd,
+            sum(pol.still_deliver_val_idr) FILTER (WHERE COALESCE(pol.still_deliver_val,0) > 0) AS open_idr,
+            avg(pol.sourcing_days) FILTER (WHERE pol.sourcing_days >= 0) AS avg_src,
+            avg(pol.po_approval_days) FILTER (WHERE pol.po_approval_days >= 0) AS avg_poa,
+            avg(pol.delivery_days) FILTER (WHERE pol.delivery_days >= 0) AS avg_dlt,
+            avg(pol.receipt_date - pri.requisition_date)
+              FILTER (WHERE pol.receipt_date - pri.requisition_date >= 0) AS avg_e2e
+       FROM core.fact_po_line pol
+       LEFT JOIN core.fact_pr_item pri
+         ON pri.dataset_version_id = pol.dataset_version_id
+        AND pri.pr_no = pol.pr_no AND pri.pr_item = pol.pr_item
+      WHERE ${where}`,
+    params,
+  );
+
+  // The summary's PR-grain figures, same rule, same filter.
+  const ps = scoped(versionId, scope, 'pri');
+  ps.params.push(category);
+  const priCat = `$${ps.params.length}`;
+  const pgf = buildFilterClause(filter, 'pr_item', 'pri.', ps.params.length + 1);
+  ps.params.push(...pgf.params);
+  const pr = await queryOne<{ items: number; open_n: number; avg_pra: number | null }>(
+    `SELECT count(*)::int AS items,
+            count(*) FILTER (WHERE pri.status IN ('Unapproved PR','PR Approved-No PO')
+              OR EXISTS (SELECT 1 FROM core.fact_po_line _pl
+                          WHERE _pl.dataset_version_id = pri.dataset_version_id
+                            AND _pl.pr_no = pri.pr_no AND _pl.pr_item = pri.pr_item
+                            AND _pl.status IN ('PO-Not Approved','HOLD PO','PO-No GR','Partially Delivered')))::int AS open_n,
+            avg(pri.release_final_date - pri.requisition_date)
+              FILTER (WHERE pri.release_final_date - pri.requisition_date >= 0) AS avg_pra
+       FROM core.fact_pr_item pri
+      WHERE ${ps.where} AND NOT pri.is_deleted AND ${PRI_SPEND_CAT} = ${priCat}${pgf.sql}`,
+    ps.params,
+  );
+
+  if ((!head || head.lines === 0) && (!pr || pr.items === 0)) {
+    // Nothing under this filter - still answer, so the popup can offer the
+    // plants and say so, rather than a 404 for a real category.
+    const opt = lineWhere(optionsFilter);
+    const anyAtAll = await queryOne<{ n: number }>(
+      `SELECT count(*)::int AS n FROM core.fact_po_line pol WHERE ${opt.where}`, opt.params,
+    );
+    if ((anyAtAll?.n ?? 0) === 0) return null;
+  }
+
+  // Monthly spend of the top six vendors (by rupiah, which needs no rate).
+  const spendByVendor = await query<{
+    code: string | null; name: string | null; mk: string; usd: number | null; idr: number | null; n: number;
+    qty: number | null; uom: string | null; units: number;
+    by_unit: { u: string | null; q: number }[] | null;
+  }>(
+    `WITH v6 AS (
+       SELECT pol.vendor_code FROM core.fact_po_line pol
+        WHERE ${where} GROUP BY 1 ORDER BY sum(pol.net_order_value_idr) DESC NULLS LAST LIMIT 6),
+     b AS (
+       SELECT pol.vendor_code AS code, pol.vendor_name AS name,
+              to_char(pol.document_date,'YYYY-MM') AS mk,
+              pol.net_order_value_usd AS usd, pol.net_order_value_idr AS idr,
+              pol.order_qty AS q, upper(pol.order_unit) AS u
+         FROM core.fact_po_line pol JOIN v6 ON v6.vendor_code IS NOT DISTINCT FROM pol.vendor_code
+        WHERE ${where} AND pol.document_date IS NOT NULL),
+     -- Per unit, for a vendor-month bought in more than one ("12 PC + 3 SET").
+     bu AS (SELECT code, mk, u, sum(q) AS q FROM b GROUP BY 1, 2, 3)
+     SELECT b.code, max(b.name) AS name, b.mk,
+            sum(b.usd) AS usd, sum(b.idr) AS idr, count(*)::int AS n,
+            -- Ordered quantity for the hover (19 Nov 2026). Summed as ordered; a
+            -- vendor-month in more than one unit is listed per unit, never added.
+            sum(b.q) AS qty, min(b.u) AS uom, count(DISTINCT b.u)::int AS units,
+            (SELECT jsonb_agg(jsonb_build_object('u', bu.u, 'q', bu.q) ORDER BY bu.q DESC)
+               FROM bu WHERE bu.code IS NOT DISTINCT FROM b.code AND bu.mk = b.mk) AS by_unit
+       FROM b
+      GROUP BY b.code, b.mk ORDER BY b.mk`,
+    params,
+  );
+
+  // The popup's trend is unit price, as on the Material 360 (26 Nov 2026).
+  const [catPriceByVendor, catPriceByPlant, catLines] = await Promise.all([
+    unitPriceByMonth(where, params, 'vendor'),
+    unitPriceByMonth(where, params, 'plant'),
+    queryOne<{ n: number }>(
+      `SELECT count(*)::int AS n FROM core.fact_po_line pol
+        WHERE ${where} AND pol.net_order_value_idr > 0 AND NOT pol.is_token_price
+          AND pol.order_qty > 0 AND pol.document_date IS NOT NULL`,
+      params,
+    ),
+  ]);
+
+  const vendorShare = await query<{ code: string | null; name: string | null; usd: number | null; idr: number | null; n: number }>(
+    `SELECT pol.vendor_code AS code, max(pol.vendor_name) AS name,
+            sum(pol.net_order_value_usd) AS usd, sum(pol.net_order_value_idr) AS idr, count(*)::int AS n
+       FROM core.fact_po_line pol
+      WHERE ${where}
+      GROUP BY pol.vendor_code ORDER BY idr DESC NULLS LAST LIMIT 10`,
+    params,
+  );
+
+  const areaShare = await query<{ plant: string; plant_name: string; usd: number | null; idr: number | null; n: number }>(
+    `SELECT pol.plant, COALESCE(max(dp.plant_name), pol.plant) AS plant_name,
+            sum(pol.net_order_value_usd) AS usd, sum(pol.net_order_value_idr) AS idr, count(*)::int AS n
+       FROM core.fact_po_line pol
+       LEFT JOIN core.dim_plant dp ON dp.plant = pol.plant
+      WHERE ${where}
+      GROUP BY pol.plant ORDER BY idr DESC NULLS LAST LIMIT 12`,
+    params,
+  );
+
+  const topMaterials = await query<{
+    code: string; descr: string; grp: string | null; lines: number; vendors: number;
+    usd: number | null; idr: number | null;
+  }>(
+    `SELECT pol.material_code AS code, left(max(pol.short_text), 60) AS descr,
+            max(pol.material_group) AS grp, count(*)::int AS lines,
+            count(DISTINCT pol.vendor_code)::int AS vendors,
+            sum(pol.net_order_value_usd) AS usd, sum(pol.net_order_value_idr) AS idr
+       FROM core.fact_po_line pol
+      WHERE ${where} AND pol.material_code IS NOT NULL
+      GROUP BY pol.material_code ORDER BY idr DESC NULLS LAST LIMIT 100`,
+    params,
+  );
+
+  const poHistory = await query<Record<string, unknown>>(
+    `SELECT pol.po_no AS "poNo", pol.po_item AS "poItem", pol.document_date AS "documentDate",
+            pol.material_code AS "materialCode", left(pol.short_text, 60) AS "shortText",
+            pol.plant || COALESCE(' — ' || NULLIF((SELECT _pl.plant_name FROM core.dim_plant _pl WHERE _pl.plant = pol.plant), pol.plant), '') AS plant,
+            pol.vendor_name AS "vendorName", pol.order_qty AS "orderQty", pol.order_unit AS "orderUnit",
+            pol.net_order_value / NULLIF(pol.order_qty, 0) AS "unitPrice", pol.price_unit AS "priceUnit",
+            pol.currency_code AS "currencyCode", pol.net_order_value AS "netOrderValue",
+            pol.net_order_value_usd AS "netOrderValueUsd",
+            pol.net_order_value_idr AS "netOrderValueIdr", pol.status, pol.receipt_date AS "receiptDate",
+            ${GR_QTY_ORDER_UNIT} AS "grQty",
+            pol.is_sto AS "_sto", pol.is_token_price AS "_token", pol.release_exempt AS "_exempt"
+       FROM core.fact_po_line pol
+      WHERE ${where}
+      ORDER BY pol.document_date DESC NULLS LAST, pol.po_no DESC LIMIT 200`,
+    params,
+  );
+
+  const opt = lineWhere(optionsFilter);
+  const plantOptions = await query<{ plant: string; plant_name: string; n: number }>(
+    `SELECT pol.plant, COALESCE(max(dp.plant_name), pol.plant) AS plant_name, count(*)::int AS n
+       FROM core.fact_po_line pol
+       LEFT JOIN core.dim_plant dp ON dp.plant = pol.plant
+      WHERE ${opt.where} AND pol.plant IS NOT NULL
+      GROUP BY pol.plant ORDER BY 3 DESC, 1`,
+    opt.params,
+  );
+
+  const h = head ?? {
+    lines: 0, pos: 0, vendors: 0, materials: 0, plants: 0, usd: null, idr: null, unrated: 0,
+    open_usd: null, open_idr: null, avg_src: null, avg_poa: null, avg_dlt: null, avg_e2e: null,
+  };
+  return {
+    category,
+    kpis: {
+      lineCount: h.lines,
+      poCount: h.pos,
+      vendorCount: h.vendors,
+      materialCount: h.materials,
+      plantCount: h.plants,
+      // USD only when every line carried a rate - the module's rule.
+      spendUsd: h.unrated > 0 ? null : h.usd,
+      spendIdr: h.idr,
+      unratedLines: h.unrated,
+      openCommitUsd: h.open_usd,
+      openCommitIdr: h.open_idr,
+      prItems: pr?.items ?? 0,
+      openPrItems: pr?.open_n ?? 0,
+      avgPra: pr?.avg_pra ?? null,
+      avgSrc: h.avg_src,
+      avgPoa: h.avg_poa,
+      avgDlt: h.avg_dlt,
+      avgE2e: h.avg_e2e,
+    },
+    spendByVendor: spendByVendor.map((x) => ({
+      vendorCode: x.code, vendorName: x.name, monthKey: x.mk, usd: x.usd, idr: x.idr, lines: x.n,
+      qty: x.units > 1 || x.qty === null ? null : Number(x.qty),
+      uom: x.units > 1 ? 'mixed units' : x.uom,
+      qtyByUnit: x.units > 1 ? (x.by_unit ?? []).map((b) => ({ uom: b.u, qty: Number(b.q) })) : null,
+    })),
+    priceByVendor: catPriceByVendor.map(priceRow('vendor')),
+    priceByPlant: catPriceByPlant.map(priceRow('plant')),
+    priceBasis: {
+      baseUnit: catPriceByVendor[0]?.base ?? catPriceByPlant[0]?.base ?? null,
+      // Lines charted (top six vendors, in the dominant base unit) of the
+      // lines that carry a price at all - the rest are in another unit or
+      // outside the top six; the popup says so.
+      chartedLines: catPriceByVendor.reduce((a, x) => a + x.n, 0),
+      pricedLines: catLines?.n ?? 0,
+    },
+    vendorType,
+    vendorShare: vendorShare.map((x) => ({ vendorCode: x.code, vendorName: x.name, usd: x.usd, idr: x.idr, lines: x.n })),
+    areaShare: areaShare.map((x) => ({ plant: x.plant, plantName: x.plant_name, usd: x.usd, idr: x.idr, lines: x.n })),
+    topMaterials: topMaterials.map((m) => ({
+      materialCode: m.code, description: m.descr, materialGroup: m.grp, lines: m.lines,
+      vendors: m.vendors, spendUsd: m.usd, spendIdr: m.idr, soleSource: m.vendors === 1,
+    })),
+    poHistory: decorate(poHistory),
+    plantOptions: plantOptions.map((x) => ({ value: x.plant, label: `${x.plant} ${x.plant_name === x.plant ? '' : x.plant_name}`.trim(), count: x.n })),
+    caps: { poHistory: 200, topMaterials: 100, vendorShare: 10, areaShare: 12 },
   };
 }
 
@@ -810,6 +1216,13 @@ export async function materialGroupPage(
   materialGroup: string | null = null,
   limit = 150,
   offset = 0,
+  /**
+   * The filter bar, for the category SUMMARY only (19 Oct 2026): it sits under
+   * the two category charts, which follow the bar, and opens the Category 360
+   * popup, which does too - so all three now count one population. The
+   * explorer and risk lists below stay the full catalogue, as before.
+   */
+  filter: GlobalFilter = {},
 ): Promise<Record<string, unknown>> {
   const { where, params } = scoped(versionId, scope, 'pol');
 
@@ -818,6 +1231,10 @@ export async function materialGroupPage(
   // (PRA on PR items; SRC/POA/DLT/E2E on PO lines). Blank categories are
   // dropped like v1's Boolean filter.
   const priScoped = scoped(versionId, scope, 'pri');
+  const priGf = buildFilterClause(filter, 'pr_item', 'pri.', priScoped.params.length + 1);
+  priScoped.params.push(...priGf.params);
+  const polGf = buildFilterClause(filter, 'po_line', 'pol.', params.length + 1);
+  const polParams = [...params, ...polGf.params];
   const priSummary = await query<{
     cat: string; items: number; open_n: number; avg_pra: number | null;
   }>(
@@ -830,7 +1247,7 @@ export async function materialGroupPage(
             avg(pri.release_final_date - pri.requisition_date)
               FILTER (WHERE pri.release_final_date - pri.requisition_date >= 0) AS avg_pra
        FROM core.fact_pr_item pri
-      WHERE ${priScoped.where} AND NOT pri.is_deleted
+      WHERE ${priScoped.where} AND NOT pri.is_deleted${priGf.sql}
       GROUP BY 1`,
     priScoped.params,
   );
@@ -847,9 +1264,9 @@ export async function materialGroupPage(
        LEFT JOIN core.fact_pr_item pri
          ON pri.dataset_version_id = pol.dataset_version_id
         AND pri.pr_no = pol.pr_no AND pri.pr_item = pol.pr_item
-      WHERE ${where} AND NOT pol.is_sto AND NOT pol.is_deleted
+      WHERE ${where} AND NOT pol.is_sto AND NOT pol.is_deleted${polGf.sql}
       GROUP BY 1`,
-    params,
+    polParams,
   );
   const polByCat = new Map(polSummary.map((x) => [x.cat, x]));
 
@@ -887,11 +1304,13 @@ export async function materialGroupPage(
   const materials = await query<{
     code: string; descr: string; grp: string | null; cat: string | null; lines: number;
     vendors: number; qty: number | null; usd: number | null; idr: number | null;
+    uom: string | null; units: number;
   }>(
     `SELECT pol.material_code AS code, left(max(pol.short_text), 60) AS descr,
             max(pol.material_group) AS grp, max(${POL_SPEND_CAT}) AS cat, count(*)::int AS lines,
             count(DISTINCT pol.vendor_code)::int AS vendors,
-            sum(pol.order_qty) AS qty, sum(pol.net_order_value_usd) AS usd,
+            sum(pol.order_qty * ${QTY_FACTOR}) AS qty, sum(pol.net_order_value_usd) AS usd,
+            min(${QTY_BASE}) AS uom, count(DISTINCT ${QTY_BASE})::int AS units,
             sum(pol.net_order_value_idr) AS idr
        FROM core.fact_po_line pol
       WHERE ${where} AND NOT pol.is_sto AND pol.material_code IS NOT NULL${extra}
@@ -966,7 +1385,11 @@ export async function materialGroupPage(
       category: m.cat,
       lines: m.lines,
       vendors: m.vendors,
-      qty: m.qty,
+      // Ordered quantity (26 Nov 2026: the explorer's Quantity column), mass
+      // in KG and volume in L. A material ordered in units that do not
+      // convert (PC and KG, say) has no single total.
+      qty: m.units > 1 ? null : m.qty,
+      uom: m.units > 1 ? 'mixed units' : m.uom,
       spendUsd: m.usd,
       spendIdr: m.idr,
       soleSource: m.vendors === 1,

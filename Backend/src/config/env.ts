@@ -83,6 +83,11 @@ export const EnvSchema = z
     STORAGE_DEPLOYMENT: optional(z.enum(['dev', 'prod']).optional()),
     STORAGE_PROJECT_SLUG: optional(z.string().min(1).optional()),
     STORAGE_LOCAL_PATH: optional(z.string().optional()),
+    // With STORAGE_LOCAL_PATH: the path is a NAS mount, so check it is one at
+    // boot (12 Nov 2026). Production reads APPs/PCT at the share root, which the
+    // composed root/deployment/slug form cannot express ('prod' would add a
+    // folder), so it uses an explicit path - and keeps the missing-mount check.
+    STORAGE_EXPECT_MOUNT: bool.default(false),
 
     // Fallback share folder, and the local stand-in for the NAS in dev: any
     // readable directory holding the six SAP exports.
@@ -94,6 +99,13 @@ export const EnvSchema = z
     INGEST_FILE_SETTLE_SECONDS: z.coerce.number().int().min(0).default(30),
     INGEST_STALL_CYCLES: z.coerce.number().int().positive().default(4),
     INGEST_AUTOPOLL_ENABLED: bool.default(true),
+    // Ingest isolation (26 Nov 2026, the production wedge): every ingest runs in
+    // a worker thread with its own heap, so the API keeps answering whatever
+    // the parse and transform cost. false = in-process, as before.
+    INGEST_IN_WORKER: bool.default(true),
+    // The background jobs (share pickup, Coupa and Data Hub syncs) wait this
+    // long after a start, so they do not pile onto the start-up cache warm.
+    BACKGROUND_START_DELAY_SECONDS: z.coerce.number().int().min(0).max(3600).default(180),
 
     // Coupa API (TECH_04). All optional: without them the poller stays off and
     // the Admin panel says "not configured". Staging vs production is only here.
@@ -110,6 +122,26 @@ export const EnvSchema = z
           // the client is granted this scope, the app simply never asked.
           'core.supplier.read core.common.read',
       ),
+
+    // Data Hub Management (DHM), the master-data hub (040, 23 Oct 2026):
+    // exchange rates come from its `exchange_rate` master. All optional, like
+    // Coupa's: without them the poller stays off and the Admin FX page says
+    // "not configured". The private key is a secret - env only, never the DB.
+    // DHM_BASE_URL is the API root, e.g. http://test-datahub.kpndomain.com/api
+    DHM_BASE_URL: z.string().url().optional(),
+    DHM_PUBLIC_KEY: z.string().optional(),
+    DHM_PRIVATE_KEY: z.string().optional(),
+    DHM_FX_ENTITY: z.string().regex(/^[a-z][a-z0-9_]*$/).default('exchange_rate'),
+    DHM_FX_SYNC_MINUTES: z.coerce.number().int().min(5).max(1440).default(60),
+    // The scheduled Data Hub FX sync can be switched off without a code change
+    // (26 Nov 2026); manual syncs from the Admin page still work.
+    DHM_FX_ENABLED: bool.default(true),
+    // Plant master from the Data Hub (26 Nov 2026): the names shown beside
+    // every plant code. Read once a day; the entity's fields are resolved from
+    // its catalog, so only its slug is configured.
+    DHM_PLANT_ENTITY: z.string().regex(/^[a-z][a-z0-9_]*$/).default('plant'),
+    DHM_PLANT_SYNC_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+    DHM_PLANT_ENABLED: bool.default(true),
 
     SMTP_HOST: z.string().default('mailhog'),
     SMTP_PORT: z.coerce.number().int().positive().default(1025),

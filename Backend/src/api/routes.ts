@@ -6,18 +6,24 @@
  * than silently public.
  */
 
+import { clearResultCache, memo } from '../modules/analytics/cache.js';
+import { warmDefaultView } from '../modules/analytics/warm.js';
+
+import { storageHealth } from '../config/storage.js';
+import { qint } from './guards.js';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import multer from 'multer';
+import { FileFormatError } from '../modules/ingest/parse.js';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { freshnessState, type FreshnessState } from '@pct/rules';
-import { FEEDS, KPI_TITLES, ROLE_RANK, type Role } from '@pct/contracts';
+import { FEEDS, KPI_TITLES, ROLE_RANK, type PageKey, type Role } from '@pct/contracts';
 import {
   buildErrorWorkbook, errorWorkbookName, loadFindingRows, loadRowErrors,
 } from '../modules/ingest/error_report.js';
-import { resolvePages } from '../modules/authz/pages.js';
+import { allows, resolvePages } from '../modules/authz/pages.js';
 import { loadEnv } from '../config/env.js';
 import { healthCheck, pool, query, queryOne } from '../db/client.js';
 import { buildMart } from '../modules/analytics/mart.js';
@@ -31,24 +37,26 @@ import {
 import {
   destroySession, loadSession, sessionFingerprint, sessionStoreHealthy, sessionStoreKind,
 } from '../modules/auth/session.js';
-import { resolveScope, type ScopeEntry } from '../modules/authz/scope.js';
+import { resolveScope, scopeIsUnrestricted, type ScopeEntry } from '../modules/authz/scope.js';
 import { recordAudit, listAudit, verifyAuditChain } from '../modules/audit/audit.js';
 import {
   DrillTokenError, executeDrill, issueDrillToken, openDrillToken, type DrillPredicate,
 } from '../modules/analytics/drill.js';
 import { CHART_BY_ID, CHART_META } from '../modules/analytics/charts.js';
-import { getFindings, publishVersion, runIngest } from '../modules/ingest/pipeline.js';
-import { ManualUploadSource, type DiscoveredFile } from '../modules/ingest/sources.js';
+import { getFindings, publishVersion } from '../modules/ingest/pipeline.js';
+import { type DiscoveredFile } from '../modules/ingest/sources.js';
+import { IngestWorkerError, runIngestIsolated } from '../modules/ingest/isolated.js';
 import {
-  PerFeedShareSource, archiveAfterRun, diagnoseMissing, loadShareConfig,
+  INGEST_LOCK_KEY, diagnoseMissing, withIngestLock,
 } from '../modules/ingest/share_poller.js';
 import { archiveSummary } from '../modules/ingest/archive.js';
 import { notify } from '../modules/notify/mailer.js';
 import { ingestFailureBody } from '../modules/notify/messages.js';
+import { kpiThreshold } from '../modules/analytics/mart_parity.js';
 import { loadRuleSnapshot, listRuleHistory, setRule } from '../modules/admin/rules.js';
 import {
   queryDetail, DETAIL_COLUMNS, DETAIL_QUERY_PARAMS, parseDetailQuery,
-  describeDetailFilters, isAgeBand, isMoneyState,
+  describeDetailFilters, isAgeBand, isMoneyState, detailCatalog, detailLookup,
 } from '../modules/analytics/detail.js';
 import {
   buildExportWorkbook, exportFileName, MAX_EXPORT_ROWS,
@@ -61,6 +69,12 @@ import {
 } from '../modules/analytics/live.js';
 import { mountExtraRoutes } from './routes_extra.js';
 
+/** Drop cached results of the current version and re-warm the default view in the background. */
+function refreshResultCache(): void {
+  clearResultCache();
+  void warmDefaultView().catch(() => undefined);
+}
+
 const env = loadEnv();
 
 // ─────────────────────────────────────────────────────────────── middleware
@@ -69,6 +83,8 @@ interface Ctx {
   principal: Principal;
   scope: ScopeEntry[];
   sid: string;
+  /** How THIS session signed in - a Hub session never owes a password change. */
+  authMethod: 'sso' | 'local';
 }
 
 declare global {
@@ -79,6 +95,11 @@ declare global {
       requestId?: string;
     }
   }
+}
+
+/** A failed ingest thread, as a problem the operator can read (26 Nov 2026). */
+function asIngestProblem(e: unknown): unknown {
+  return e instanceof IngestWorkerError ? new HttpProblem(500, 'ingest-failed', 'The load failed', e.message) : e;
 }
 
 export class HttpProblem extends Error {
@@ -109,6 +130,53 @@ function pub(handler: (req: Request, res: Response) => Promise<void> | void) {
   };
 }
 
+/**
+ * Endpoints that return totals over ALL data. They are not yet computed per
+ * data scope, so a user whose scope is narrower than everything must not get
+ * them - they would see figures for plants and companies outside their grant
+ * (security review SEC-S-06). Every grant today is ('*','*','*'), so nobody is
+ * affected now; this keeps the User Access scope editor from silently leaking
+ * the day someone is narrowed. Row-level routes (drill, rows, detail, export)
+ * ARE scope-filtered and stay open.
+ */
+const FULL_SCOPE_PREFIXES = [
+  // Not /api/v1/openitems/ (11 Dec 2026): its summary is row-scoped like the
+  // Detail Table, so a plant-scoped Store user sees their own backlog.
+  '/api/v1/kpi', '/api/v1/chart', '/api/v1/filters', '/api/v1/exec/',
+  '/api/v1/snapshot', '/api/v1/coupa/', '/api/v1/admin/fx', '/api/v1/entity/', '/api/v1/custom/',
+  '/api/v1/master',
+];
+
+/**
+ * API routes that belong to ONE page of the page-permission matrix. The matrix
+ * used to hide tabs only; a user with 'none' on a page could still call its
+ * API (security review SEC-S-07). Shared endpoints (KPIs, charts, drills, the
+ * 360 popups that open from many pages) are deliberately not listed - they
+ * serve every page. Writes need 'edit', reads 'view'.
+ */
+const PAGE_ROUTES: [string, PageKey][] = [
+  ['/api/v1/exec/', 'execsummary'],
+  ['/api/v1/coupa/sourcing', 'coupa_src'],
+  ['/api/v1/coupa/invoices', 'coupa_inv'],
+  ['/api/v1/sap-dp', 'coupa_inv'],
+  ['/api/v1/master', 'master'],
+  ['/api/v1/admin/master/', 'master'],
+  ['/api/v1/entity/vendors', 'vendors'],
+  ['/api/v1/entity/vendor-pivot', 'vendors'],
+  ['/api/v1/entity/vendor-otd', 'vendors'],
+  ['/api/v1/entity/material-groups', 'materials'],
+];
+// Not listed, on purpose: /openitems/summary (the sidebar badge on every page),
+// /custom/saved (layouts load on every page), /dataset/:id/validation (inline
+// findings on every tab) and /detail (the Detail Table is embedded in Open
+// Items). Guarding them would break pages the user IS allowed to see; their
+// rows are scope-filtered regardless.
+
+function pageFor(path: string): PageKey | null {
+  for (const [prefix, key] of PAGE_ROUTES) if (path === prefix || path.startsWith(prefix)) return key;
+  return null;
+}
+
 function role(min: Role, handler: (req: Request, res: Response, ctx: Ctx) => Promise<void> | void) {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -131,19 +199,101 @@ function role(min: Role, handler: (req: Request, res: Response, ctx: Ctx) => Pro
       // Forced rotation (011): while the flag is set the ONLY reachable
       // endpoints are the ones needed to change it. Enforced here, in the one
       // guard every authenticated route goes through — not merely in the UI.
-      if (principal.mustChangePassword && !PASSWORD_CHANGE_ALLOWLIST.has(req.path)) {
+      // Not for a Hub session: it did not use a password, so a temporary one
+      // (e.g. issued by an admin later) is no reason to block it.
+      if (principal.mustChangePassword && session.data.authMethod !== 'sso'
+          && !PASSWORD_CHANGE_ALLOWLIST.has(req.path)) {
         throw new HttpProblem(
           403, 'password-change-required',
           'Your temporary password must be changed before using the application.',
         );
       }
       const scope = await resolveScope(principal.userId);
-      const ctx: Ctx = { principal, scope, sid: session.sid };
+      if (scope.length > 0 && !scopeIsUnrestricted(scope)
+          && FULL_SCOPE_PREFIXES.some((p) => req.path === p || req.path.startsWith(p))) {
+        throw new HttpProblem(
+          403, 'scope-restricted', 'This view summarises all data',
+          'Your data access covers part of the data, and this summary is not yet computed per scope. '
+            + 'Use the Detail Table, which shows exactly the rows you may see.',
+        );
+      }
+      const page = pageFor(req.path);
+      if (page && rank < ROLE_RANK.admin) {
+        const need = req.method === 'GET' ? 'view' : 'edit';
+        if (!allows(await resolvePages(principal.userId, principal.roles), page, need)) {
+          await recordAudit({
+            action: 'authz.denied', actorUserId: principal.userId, actorEmail: principal.email,
+            outcome: 'denied', detail: { page, need, path: req.path }, ip: req.ip,
+          });
+          throw new HttpProblem(403, 'page-not-permitted', `Your access does not include this page (${page})`);
+        }
+      }
+      const ctx: Ctx = { principal, scope, sid: session.sid, authMethod: session.data.authMethod };
       req.ctx = ctx;
       await handler(req, res, ctx);
     } catch (e) {
       next(e);
     }
+  };
+}
+
+/**
+ * Analyst, OR a viewer whom the page matrix grants Open Items (11 Dec 2026).
+ *
+ * BUH and Store users sign in through the Hub with the viewer role, and are
+ * given Open Items in Admin -> Page Permission. The page reads the Open Items
+ * summary, the Detail rows it embeds, the card drills and the inline findings,
+ * all analyst routes - so without this the page would open and stay empty.
+ * Rows are scope-filtered as for everyone else.
+ */
+function analystOrOpenItems(handler: (req: Request, res: Response, ctx: Ctx) => Promise<void> | void) {
+  return role('viewer', async (req, res, ctx) => {
+    const rank = Math.max(...ctx.principal.roles.map((r) => ROLE_RANK[r] ?? 0), 0);
+    if (rank < ROLE_RANK.analyst
+        && !allows(await resolvePages(ctx.principal.userId, ctx.principal.roles), 'openitems', 'view')) {
+      await recordAudit({
+        action: 'authz.denied', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+        outcome: 'denied', detail: { required: 'analyst or openitems:view', path: req.path }, ip: req.ip,
+      });
+      throw new HttpProblem(403, 'insufficient-role', 'Requires analyst, or Open Items in your page access');
+    }
+    await handler(req, res, ctx);
+  });
+}
+
+/**
+ * The same session + role test as role(), as a plain middleware, for routes
+ * whose body is parsed by a middleware that would otherwise run first. The
+ * upload route used to let multer buffer up to 10 x 60 MB into memory for an
+ * anonymous caller before role('steward') ever looked (security review
+ * SEC-S-11). role() still runs afterwards and does the audit and scope work.
+ */
+function preAuth(min: Role) {
+  return async (req: Request, _res: Response, next: NextFunction) => {
+    try {
+      const session = await loadSession(req);
+      if (!session) throw new HttpProblem(401, 'not-authenticated', 'Not signed in');
+      const principal = await loadPrincipal(session.data.userId);
+      if (!principal) throw new HttpProblem(401, 'not-authenticated', 'Session no longer valid');
+      const rank = Math.max(...principal.roles.map((r) => ROLE_RANK[r] ?? 0), 0);
+      if (rank < ROLE_RANK[min]) throw new HttpProblem(403, 'insufficient-role', `Requires ${min}`);
+      next();
+    } catch (e) {
+      next(e);
+    }
+  };
+}
+
+/** UPLOAD_MAX_BATCH_MB across all files of one request (it was declared, never enforced). */
+function batchLimit() {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    const files = (req.files ?? []) as Express.Multer.File[];
+    const total = files.reduce((n, f) => n + f.size, 0);
+    if (total > env.UPLOAD_MAX_BATCH_MB * 1024 * 1024) {
+      return next(new HttpProblem(413, 'batch-too-large',
+        `The files total ${Math.round(total / 1048576)} MB, over the ${env.UPLOAD_MAX_BATCH_MB} MB limit for one upload`));
+    }
+    next();
   };
 }
 
@@ -237,7 +387,11 @@ export function buildRouter(): Router {
     // FEEDS.length, not 6: the bundle grew by four optional reference files
     // (018) and multer silently rejects the surplus, which would surface as a
     // confusing "incomplete bundle" for a user who selected all ten.
-    limits: { fileSize: env.UPLOAD_MAX_FILE_MB * 1024 * 1024, files: FEEDS.length },
+    limits: {
+      fileSize: env.UPLOAD_MAX_FILE_MB * 1024 * 1024, files: FEEDS.length,
+      // No form fields are expected beyond the files themselves.
+      fields: 20, fieldSize: 64 * 1024, parts: FEEDS.length + 20,
+    },
   });
 
   // ── auth ──
@@ -252,7 +406,7 @@ export function buildRouter(): Router {
     if (!(await ensureOidcReady())) {
       throw new HttpProblem(503, 'sso-unavailable', 'The DWS Hub is not reachable right now');
     }
-    res.redirect(302, buildAuthorizeUrl(req.query.returnTo as string | undefined));
+    res.redirect(302, await buildAuthorizeUrl(req.query.returnTo as string | undefined));
   }));
 
   r.get('/auth/oidc/callback', pub(async (req, res) => {
@@ -260,17 +414,37 @@ export function buildRouter(): Router {
     if (!(await ensureOidcReady())) {
       throw new HttpProblem(503, 'sso-unavailable', 'The DWS Hub is not reachable right now');
     }
-    const out = await handleOidcCallback(
-      {
-        code: req.query.code as string | undefined,
-        state: req.query.state as string | undefined,
-        // Present ONLY in the IdP-initiated flow: the Hub created the PKCE
-        // challenge itself. Branching on this is what makes both flows work.
-        code_verifier: req.query.code_verifier as string | undefined,
-      },
-      req,
-      res,
-    );
+    let out;
+    try {
+      out = await handleOidcCallback(
+        {
+          code: req.query.code as string | undefined,
+          state: req.query.state as string | undefined,
+          // Present ONLY in the IdP-initiated flow: the Hub created the PKCE
+          // challenge itself. Branching on this is what makes both flows work.
+          code_verifier: req.query.code_verifier as string | undefined,
+        },
+        req,
+        res,
+      );
+    } catch (e) {
+      // A refused SSO sign-in is a page the person reads in the browser, not an
+      // API error: say why, in words, instead of a bare 500 JSON body.
+      if (!(e instanceof AuthError)) throw e;
+      await recordAudit({
+        action: 'auth.login', outcome: 'failure', ip: req.ip,
+        detail: { method: 'sso', reason: e.message.slice(0, 300) },
+      });
+      const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+      res.status(e.code === 'disabled' ? 403 : 401).type('html').send(
+        `<!doctype html><meta charset="utf-8"><title>Sign-in failed</title>`
+        + `<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;color:#1f2a3c">`
+        + `<h1 style="font-size:1.4rem">Sign-in through the DWS Hub did not complete</h1>`
+        + `<p>${esc(e.code === 'invalid-credentials' && /e-mail|email|Hub/.test(e.message) ? e.message : 'The sign-in could not be verified. Please try again from the Hub.')}</p>`
+        + `<p><a href="/">Back to the Procurement Control Tower sign-in page</a></p></body>`,
+      );
+      return;
+    }
     // 303 so the browser issues a GET carrying the fresh cookie.
     res.redirect(303, out.returnTo);
   }));
@@ -304,7 +478,7 @@ export function buildRouter(): Router {
       throw new HttpProblem(400, 'invalid-body', 'currentPassword and newPassword are required');
     }
     try {
-      await changeLocalPassword(ctx.principal.userId, currentPassword, newPassword);
+      await changeLocalPassword(ctx.principal.userId, currentPassword, newPassword, ctx.sid);
     } catch (e) {
       if (e instanceof AuthError) {
         await recordAudit({
@@ -326,7 +500,7 @@ export function buildRouter(): Router {
   r.post('/auth/logout', pub(async (req, res) => {
     const session = await loadSession(req);
     if (session) {
-      await destroySession(res, session.sid);
+      await destroySession(res, session.sid, session.data.userId);
       await recordAudit({ action: 'auth.logout', actorUserId: session.data.userId, outcome: 'success', ip: req.ip });
     }
     res.status(204).end();
@@ -349,8 +523,15 @@ export function buildRouter(): Router {
       department: ctx.principal.department,
       jobRole: ctx.principal.jobRole,
       pages: await resolvePages(ctx.principal.userId, ctx.principal.roles),
-      mustChangePassword: ctx.principal.mustChangePassword,
+      // The browser shows the change-password screen from this flag; never to
+      // a Hub session.
+      mustChangePassword: ctx.principal.mustChangePassword && ctx.authMethod !== 'sso',
       ssoEnabled: oidcEnabled(),
+      // The Hub user id (OIDC `sub`) of an SSO user, for the Hub SDK's
+      // identify call (11 Nov 2026). Null for a local-password user.
+      hubSubject: (await queryOne<{ s: string | null }>(
+        'SELECT sso_subject AS s FROM app.app_user WHERE id = $1', [ctx.principal.userId],
+      ))?.s ?? null,
     });
   }));
 
@@ -368,6 +549,17 @@ export function buildRouter(): Router {
   r.put('/api/v1/me/preferences/:key', role('viewer', async (req, res, ctx) => {
     const value = (req.body ?? {}).value;
     if (value === undefined) throw new HttpProblem(400, 'invalid-body', 'value is required');
+    // Bounded per user (security review SEC-S-34): a sane key, at most 64 KB a
+    // value and 200 keys - enough for every layout and view the app saves.
+    const pkey = String(req.params.key ?? '');
+    if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(pkey)) throw new HttpProblem(400, 'invalid-key', 'Invalid preference key');
+    if (JSON.stringify(value).length > 64 * 1024) throw new HttpProblem(413, 'too-large', 'Preference value over 64 KB');
+    const count = await queryOne<{ n: number; has: boolean }>(
+      `SELECT count(*)::int AS n, coalesce(bool_or(pref_key = $2), false) AS has
+         FROM app.user_preference WHERE user_id = $1`,
+      [ctx.principal.userId, pkey],
+    );
+    if (!count?.has && (count?.n ?? 0) >= 200) throw new HttpProblem(409, 'too-many', 'Too many saved preferences');
     await query(
       `INSERT INTO app.user_preference (user_id, pref_key, pref_value)
        VALUES ($1, $2, $3::jsonb)
@@ -470,14 +662,14 @@ export function buildRouter(): Router {
     res.json({ versions: rows, retained: env.DATASET_VERSIONS_RETAINED });
   }));
 
-  r.get('/api/v1/dataset/:id/validation', role('analyst', async (req, res) => {
+  r.get('/api/v1/dataset/:id/validation', analystOrOpenItems(async (req, res) => {
     const id = Number(req.params.id);
     const v = await queryOne<{ batch_id: number }>(
       `SELECT batch_id FROM core.dataset_version WHERE id = $1`,
       [id],
     );
     if (!v) throw new HttpProblem(404, 'not-found', 'Dataset version not found');
-    res.json({ datasetVersionId: id, batchId: v.batch_id, findings: await getFindings(v.batch_id) });
+    res.json({ datasetVersionId: id, batchId: v.batch_id, findings: await memo(id, ['findings', v.batch_id], () => getFindings(v.batch_id)) });
   }));
 
   // ── KPIs ──
@@ -486,7 +678,7 @@ export function buildRouter(): Router {
     requireScope(ctx);
     const v = await currentVersion();
     if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');
-    res.json({ datasetVersionId: v.id, ...(await globalFilterOptions(v.id)) });
+    res.json({ datasetVersionId: v.id, ...(await memo(v.id, ['filters'], () => globalFilterOptions(v.id))) });
   }));
 
   r.get('/api/v1/kpi', role('viewer', async (req, res, ctx) => {
@@ -519,11 +711,13 @@ export function buildRouter(): Router {
     // live path cannot affect the default dashboard.
     if (!isEmptyFilter(gf)) {
       const fpLive = sessionFingerprint(ctx.sid);
-      const liveAll = await computeLiveKpis(v.id, gf);
+      // Only the page's own KPIs are computed (24 Nov 2026), each cached on its
+      // own - see computeLiveKpis. The grouped builders return their whole
+      // group, so the result is still narrowed to what was asked.
+      const liveAll = await computeLiveKpis(v.id, gf, wanted);
       const live = wanted ? liveAll.filter((k) => wanted.has(k.kpiId)) : liveAll;
-      // Membership is tested against EVERY live KPI, not just the requested
-      // ones: a KPI that recomputes live must not be listed as unavailable
-      // merely because this page did not ask for it.
+      // A wanted KPI with no live computation is not in liveAll and is listed
+      // as unavailable below; one that recomputes live always is.
       const liveIds = new Set(liveAll.map((k) => k.kpiId));
 
       // The 18 original mart KPIs (cycle times, GR/IR share, expedite, WBS…)
@@ -572,6 +766,7 @@ export function buildRouter(): Router {
             unit: k.unit,
             currencyBasis: k.currencyBasis,
             severity: k.severity,
+            threshold: kpiThreshold(k.kpiId),
             statusReason: k.statusReason,
             detail: k.detail,
             drillToken:
@@ -617,6 +812,7 @@ export function buildRouter(): Router {
         unit: k.unit,
         currencyBasis: k.currency_basis,
         severity: k.severity,
+        threshold: kpiThreshold(k.kpi_id),
         statusReason: k.status_reason,
         detail: k.detail,
         // A disabled KPI gets no drill token: there is nothing behind it.
@@ -649,7 +845,7 @@ export function buildRouter(): Router {
     if (!isEmptyFilter(gf) && liveChartAvailable(meta.chartId)) {
       // Every series, not just the first: computeLiveChart used to return one,
       // so a filtered multi-series panel silently lost the rest.
-      const liveSeries = await computeLiveChartSeries(v.id, meta.chartId, gf);
+      const liveSeries = await memo(v.id, ['chart', meta.chartId, gf], () => computeLiveChartSeries(v.id, meta.chartId, gf));
       if (liveSeries) {
         const fpLive = sessionFingerprint(ctx.sid);
         // Buckets are the UNION across series, ordered by the ordinal the specs
@@ -775,15 +971,17 @@ export function buildRouter(): Router {
 
   // ── drill ──
 
-  r.get('/api/v1/drill/:token', role('analyst', async (req, res, ctx) => {
-    const limit = Math.min(Number(req.query.limit ?? 100), 1000);
-    const offset = Number(req.query.cursor ?? 0);
+  r.get('/api/v1/drill/:token', analystOrOpenItems(async (req, res, ctx) => {
+    const limit = qint(req.query.limit, 100, 1, 1000);
+    const offset = qint(req.query.cursor, 0, 0, 1_000_000_000);
     try {
       const payload = openDrillToken(req.params.token!, sessionFingerprint(ctx.sid), ctx.scope);
       const sortKey = req.query.sort === undefined ? null : String(req.query.sort);
       const sort = sortKey === null ? null
         : { key: sortKey, dir: String(req.query.dir) === 'desc' ? 'desc' as const : 'asc' as const };
-      const page = await executeDrill(payload, limit, offset, sort);
+      const extra = req.query.cols === undefined ? []
+        : String(req.query.cols).split(',').map((x) => x.trim()).filter((x) => x.startsWith('dt_')).slice(0, 100);
+      const page = await executeDrill(payload, limit, offset, sort, extra);
       res.json({ ...page, asOfDate: (await currentVersion())?.asOfDate ?? null });
     } catch (e) {
       if (e instanceof DrillTokenError) {
@@ -820,8 +1018,11 @@ export function buildRouter(): Router {
       const payload = openDrillToken(req.params.token!, sessionFingerprint(ctx.sid), ctx.scope);
       // The panel's sort, so the file is in the order on screen.
       const sortKey = req.query.sort === undefined ? null : String(req.query.sort);
+      // The Detail columns shown on screen come along (27 Nov 2026).
+      const extraKeys = req.query.cols === undefined ? []
+        : String(req.query.cols).split(',').map((x) => x.trim()).filter((x) => x.startsWith('dt_')).slice(0, 100);
       const page = await executeDrill(payload, MAX_EXPORT_ROWS, 0, sortKey === null ? null
-        : { key: sortKey, dir: String(req.query.dir) === 'desc' ? 'desc' : 'asc' });
+        : { key: sortKey, dir: String(req.query.dir) === 'desc' ? 'desc' : 'asc' }, extraKeys);
       const v = await currentVersion();
 
       // The panel's heading, so the file is named after the figure the user
@@ -843,7 +1044,10 @@ export function buildRouter(): Router {
       filters.unshift(['Figure', page.label]);
       if (page.note) filters.push(['Note', page.note]);
       if (page.totals?.idrSum !== null && page.totals?.idrSum !== undefined) {
-        filters.push(['Total (document IDR)', String(page.totals.idrSum)]);
+        const what = page.totals.basis === 'still_to_deliver' ? ', still to deliver'
+          : page.totals.basis === 'still_to_invoice' ? ', still to invoice' : '';
+        filters.push([page.grain === 'po_line' ? `Total (IDR, every currency at the dataset rate${what})`
+          : 'Total (IDR)', String(page.totals.idrSum)]);
       }
       // Stated rather than omitted: a USD total the panel refused to show
       // because some lines have no rate must not look like a zero here.
@@ -861,7 +1065,7 @@ export function buildRouter(): Router {
       // means every column, as before.
       const wanted = req.query.cols === undefined ? []
         : String(req.query.cols).split(',').map((x) => x.trim()).filter((x) => x !== '');
-      const byKey = new Map(page.columns.map((c) => [c.key, c]));
+      const byKey = new Map([...page.columns, ...(page.extraColumns ?? [])].map((c) => [c.key, c]));
       const picked = wanted.map((k) => byKey.get(k)).filter((c): c is NonNullable<typeof c> => c !== undefined);
       const wb = buildExportWorkbook(picked.length > 0 ? picked : page.columns, page.rows, {
         sheetName: 'Rows',
@@ -937,8 +1141,8 @@ export function buildRouter(): Router {
     );
     const page = await executeDrill(
       payload,
-      Math.min(Number(req.query.limit ?? 100), 1000),
-      Number(req.query.cursor ?? 0),
+      qint(req.query.limit, 100, 1, 1000),
+      qint(req.query.cursor, 0, 0, 1_000_000_000),
     );
     res.json({ ...page, asOfDate: v.asOfDate, appliedFilters: filters });
   }));
@@ -946,11 +1150,36 @@ export function buildRouter(): Router {
 
   // ── detail table (v1 pg-dt, 41 columns) ──
 
-  r.get('/api/v1/detail/columns', role('analyst', async (_req, res) => {
+  r.get('/api/v1/detail/columns', analystOrOpenItems(async (_req, res) => {
     res.json({ columns: DETAIL_COLUMNS.map(({ sql: _s, ...rest }) => rest) });
   }));
 
-  r.get('/api/v1/detail', role('analyst', async (req, res, ctx) => {
+  /**
+   * Detail columns for rows another table already holds (27 Nov 2026): the
+   * entity popups' PO lists ask for the Detail columns their reader added.
+   * GET with no body returns the catalog; POST {grain, keys, cols} the values.
+   */
+  r.get('/api/v1/detail/catalog', analystOrOpenItems(async (_req, res) => {
+    res.json({ columns: detailCatalog() });
+  }));
+
+  r.post('/api/v1/detail/lookup', role('analyst', async (req, res, ctx) => {
+    requireScope(ctx);
+    const v = await currentVersion();
+    if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');
+    const b = (req.body ?? {}) as { grain?: unknown; keys?: unknown; cols?: unknown };
+    const grain = b.grain === 'pr_item' ? 'pr_item' : b.grain === 'po_line' ? 'po_line' : null;
+    if (grain === null) throw new HttpProblem(400, 'invalid-parameter', 'grain must be pr_item or po_line');
+    const keys = (Array.isArray(b.keys) ? b.keys : [])
+      .filter((k): k is [unknown, unknown] => Array.isArray(k) && k.length === 2)
+      .map((k) => [String(k[0]), Number(k[1])] as const)
+      .filter((k) => k[0] !== '' && Number.isInteger(k[1]))
+      .slice(0, 1000);
+    const cols = (Array.isArray(b.cols) ? b.cols : []).map(String).slice(0, 100);
+    res.json(await detailLookup(v.id, ctx.scope, grain, keys, cols));
+  }));
+
+  r.get('/api/v1/detail', analystOrOpenItems(async (req, res, ctx) => {
     requireScope(ctx);
     const v = await currentVersion();
     if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');
@@ -979,8 +1208,8 @@ export function buildRouter(): Router {
       ctx.scope,
       filters,
       sort,
-      Math.min(Number(req.query.limit ?? 200), 1000),
-      Number(req.query.cursor ?? 0),
+      qint(req.query.limit, 200, 1, 1000),
+      qint(req.query.cursor, 0, 0, 1_000_000_000),
       String(req.query.facets ?? '') === 'true',
     );
     res.json(page);
@@ -1116,6 +1345,12 @@ export function buildRouter(): Router {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // The pickup's lock, held to COMMIT: a rebuild must not interleave with a load.
+      const lk = await client.query<{ ok: boolean }>(`SELECT pg_try_advisory_xact_lock($1) AS ok`, [INGEST_LOCK_KEY]);
+      if (!lk.rows[0]?.ok) {
+        await client.query('ROLLBACK');
+        throw new HttpProblem(409, 'busy', 'A load is running - try the rebuild again in a minute');
+      }
 
       // Read the disabled set BEFORE deleting the rows that carry it. A KPI
       // disabled by a validation finding must stay disabled and keep saying
@@ -1146,6 +1381,9 @@ export function buildRouter(): Router {
       // One transaction: a half-rebuilt mart would leave pages with some
       // figures and not others, and no way to tell which.
       await client.query('COMMIT');
+      // Mart inputs (HO flag, plant area...) are read by the live views too:
+      // the cached results of this version are stale now.
+      refreshResultCache();
 
       await recordAudit({
         action: 'admin.mart.rebuild', actorUserId: ctx.principal.userId,
@@ -1200,11 +1438,11 @@ export function buildRouter(): Router {
     const gf = parseGlobalFilter(req.query as Record<string, unknown>);
     res.json({
       datasetVersionId: v.id,
-      ...(await execTilePeriods(v.id, v.asOfDate, ctx.scope, gf)),
+      ...(await memo(v.id, ['tiles', ctx.scope, gf], () => execTilePeriods(v.id, v.asOfDate, ctx.scope, gf))),
     });
   }));
 
-  r.get('/api/v1/openitems/summary', role('analyst', async (req, res, ctx) => {
+  r.get('/api/v1/openitems/summary', analystOrOpenItems(async (req, res, ctx) => {
     requireScope(ctx);
     const v = await currentVersion();
     if (!v) throw new HttpProblem(404, 'not-found', 'No published dataset');
@@ -1215,11 +1453,13 @@ export function buildRouter(): Router {
     // The backlog table's own Plant / PR Type / PO Type filters.
     const list = (k: string): string[] => String((req.query as Record<string, unknown>)[k] ?? '')
       .split(',').map((x) => x.trim()).filter((x) => x !== '').slice(0, 300);
-    const section = { plant: list('catPlant'), prType: list('catPrType'), poType: list('catPoType') };
+    const section = {
+      plant: list('catPlant'), prType: list('catPrType'), poType: list('catPoType'), stage: list('catStage'),
+    };
     try {
       res.json({
         datasetVersionId: v.id,
-        ...(await openItemsSummary(v.id, v.asOfDate, ctx.scope, gf, section)),
+        ...(await memo(v.id, ['openitems', ctx.scope, gf, section], () => openItemsSummary(v.id, v.asOfDate, ctx.scope, gf, section))),
       });
     } catch (e) {
       throw new HttpProblem(
@@ -1254,14 +1494,23 @@ export function buildRouter(): Router {
   r.post('/api/v1/ingest/sync', role('steward', async (req, res, ctx) => {
     // Same per-feed folders/patterns the scheduler uses, so "Sync now" and the
     // scheduled pickup can never read different files.
-    const shareCfg = await loadShareConfig();
-    const source = new PerFeedShareSource(shareCfg);
+    // The same ingest job the scheduled pickup runs - same folders, patterns
+    // and after-run filing - in a worker thread so it never blocks the API
+    // (isolated.ts, 26 Nov 2026).
     const force = Boolean((req.body ?? {}).force);
-    const out = await runIngest({ source, submittedBy: ctx.principal.userId, autoPublish: true, force });
-    // The same after-run filing the scheduled pickup does. Sharing one helper is
-    // the point: these two paths already share the source so they cannot read
-    // different files, and they must not diverge on what happens next either.
-    const archive = await archiveAfterRun(source, out.outcome, 'batchId' in out ? out.batchId : null, shareCfg);
+    const ran = await withIngestLock(() => runIngestIsolated(
+      { kind: 'share', submittedBy: ctx.principal.userId, force }, 'sync now'))
+      .catch(async (e) => {
+        // Audited too (27 Nov 2026): a run that died left no trace at all, so
+        // "why did nothing change" could not be answered from the app.
+        await recordAudit({
+          action: 'ingest.sync', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+          outcome: 'failure', detail: { force, error: e instanceof Error ? e.message : String(e) }, ip: req.ip,
+        }).catch(() => undefined);
+        throw asIngestProblem(e);
+      });
+    if (ran === null) throw new HttpProblem(409, 'busy', 'Another load, upload or rebuild is running - try again in a minute');
+    const { out, archive, lastScan } = ran;
     await recordAudit({
       action: 'ingest.sync', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
       outcome: out.outcome === 'failed' ? 'failure' : 'success',
@@ -1281,15 +1530,45 @@ export function buildRouter(): Router {
         // reproduce a failure would produce a LESS informative mail than the
         // one being investigated.
         missingReasons: 'missing' in out
-          ? diagnoseMissing(out.missing, source.lastScan, out.filesRead)
+          ? diagnoseMissing(out.missing, lastScan ?? [], out.filesRead)
           : undefined,
         batchId: 'batchId' in out && out.batchId !== null ? out.batchId : undefined,
-        archive: archiveSummary(archive),
+        archive: archive ? archiveSummary(archive) : undefined,
       });
       await notify('ingest.failure', m.subject, m.body);
     }
     res.json(out);
   }));
+
+  /**
+   * Recompute (27 Nov 2026): rebuild every fact from the records already
+   * loaded, under the exclusions and rules in force now - what Admin ->
+   * Exclusions' "Save & recompute" needs. It used to re-read the pickup folder,
+   * which after-run filing empties once a load has published, and parsing the
+   * workbooks is the heaviest part of a load: on the shared staging host that
+   * pushed the server into swap until its database connections timed out.
+   */
+  r.post('/api/v1/ingest/recompute', role('admin', async (req, res, ctx) => {
+    const audit = (outcome: 'success' | 'failure', detail: Record<string, unknown>) => recordAudit({
+      action: 'ingest.recompute', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
+      outcome, detail, ip: req.ip,
+    }).catch(() => undefined);
+    const ran = await withIngestLock(() => runIngestIsolated(
+      { kind: 'recompute', submittedBy: ctx.principal.userId }, 'recompute'))
+      .catch(async (e) => {
+        await audit('failure', { error: e instanceof Error ? e.message : String(e) });
+        throw asIngestProblem(e);
+      });
+    if (ran === null) throw new HttpProblem(409, 'busy', 'Another load, upload or rebuild is running - try again in a minute');
+    const { out } = ran;
+    await audit(out.outcome === 'failed' ? 'failure' : 'success', {
+      outcome: out.outcome,
+      ...('datasetVersionId' in out ? { datasetVersionId: out.datasetVersionId } : {}),
+      ...('reason' in out ? { reason: out.reason } : {}),
+    });
+    res.json(out);
+  }));
+
 
   /**
    * The failing rows of a batch, as a workbook.
@@ -1339,7 +1618,7 @@ export function buildRouter(): Router {
 
   // Multer parses the multipart body first; role() then authorises before any
   // file is written to the spool.
-  r.post('/api/v1/ingest/upload', upload.array('files', FEEDS.length), role('steward', async (req, res, ctx) => {
+  r.post('/api/v1/ingest/upload', preAuth('steward'), upload.array('files', FEEDS.length), batchLimit(), role('steward', async (req, res, ctx) => {
     const files = (req.files as Express.Multer.File[] | undefined) ?? [];
     if (files.length === 0) throw new HttpProblem(400, 'invalid-body', 'No files supplied');
 
@@ -1360,12 +1639,16 @@ export function buildRouter(): Router {
         });
       }
 
-      const out = await runIngest({
-        source: new ManualUploadSource(staged),
+      // In a worker thread, like every ingest (isolated.ts, 26 Nov 2026).
+      const ran = await withIngestLock(() => runIngestIsolated({
+        kind: 'manual',
+        files: staged,
         submittedBy: ctx.principal.userId,
         // Manual batches wait for confirmation; automatic batches publish at once.
         autoPublish: req.query.publish === 'true',
-      });
+      }, 'upload')).catch((e) => { throw asIngestProblem(e); });
+      if (ran === null) throw new HttpProblem(409, 'busy', 'Another load, upload or rebuild is running - try again in a minute');
+      const out = ran.out;
 
       await recordAudit({
         action: 'ingest.upload', actorUserId: ctx.principal.userId, actorEmail: ctx.principal.email,
@@ -1438,7 +1721,7 @@ export function buildRouter(): Router {
   }));
 
   r.get('/api/v1/audit', role('auditor', async (req, res) => {
-    res.json({ entries: await listAudit(Number(req.query.limit ?? 100), Number(req.query.offset ?? 0)) });
+    res.json({ entries: await listAudit(qint(req.query.limit, 100, 1, 500), qint(req.query.offset, 0, 0, 1_000_000_000)) });
   }));
 
   r.get('/api/v1/audit/verify', role('admin', async (_req, res) => {
@@ -1462,11 +1745,18 @@ export function buildRouter(): Router {
   r.get('/api/v1/ready', pub(async (_req, res) => {
     const db = await healthCheck();
     const redis = await sessionStoreHealthy();
+    // Redis and the NAS folder count too: without Redis every sign-in falls
+    // back to process memory, and without the folder no pickup can run
+    // (architecture review). Status stays 'fail' only for the database; the
+    // others are 'degraded', which a probe can alert on without restarting.
+    const storage = await storageHealth();
     const checks = [
       { name: 'database', status: db.ok ? 'ok' : 'fail', latencyMs: db.latencyMs },
-      { name: 'session_store', status: redis ? 'ok' : 'fail', detail: sessionStoreKind() },
+      { name: 'session_store', status: redis && sessionStoreKind() === 'redis' ? 'ok' : 'degraded', detail: sessionStoreKind() },
+      { name: 'storage', status: storage.readable && !storage.mountWarning ? 'ok' : 'degraded' },
     ];
-    const status = checks.some((c) => c.status === 'fail' && c.name === 'database') ? 'fail' : 'ok';
+    const status = checks.some((c) => c.status === 'fail') ? 'fail'
+      : checks.some((c) => c.status === 'degraded') ? 'degraded' : 'ok';
     res.status(status === 'fail' ? 503 : 200).json({ status, checks });
   }));
 
@@ -1474,6 +1764,20 @@ export function buildRouter(): Router {
 }
 
 // ─────────────────────────────────────────────────── problem+json error filter
+
+function clientError(err: unknown): { status: number; type: string; title: string } | null {
+  const e = err as { type?: string; status?: number; code?: string; message?: string };
+  if (e?.type === 'entity.parse.failed') return { status: 400, type: 'invalid-json', title: 'The request body is not valid JSON' };
+  if (e?.type === 'entity.too.large') return { status: 413, type: 'too-large', title: 'The request body is too large' };
+  if (err instanceof multer.MulterError) {
+    if (e.code === 'LIMIT_FILE_SIZE') {
+      return { status: 413, type: 'file-too-large', title: `A file is larger than the ${env.UPLOAD_MAX_FILE_MB} MB limit` };
+    }
+    return { status: 400, type: 'invalid-upload', title: `Upload refused: ${e.message ?? e.code}` };
+  }
+  if (err instanceof FileFormatError) return { status: 400, type: 'invalid-file', title: err.message };
+  return null;
+}
 
 export function problemHandler() {
   return (err: unknown, req: Request, res: Response, _next: NextFunction): void => {
@@ -1485,6 +1789,16 @@ export function problemHandler() {
         status: err.status,
         detail: err.detail,
         requestId,
+      });
+      return;
+    }
+    // Client mistakes are 4xx with a reason, never a 500 (security review
+    // SEC-S-27): a body that is not JSON or too big, an upload over the limits,
+    // a file that is not a readable export.
+    const client = clientError(err);
+    if (client) {
+      res.status(client.status).type('application/problem+json').json({
+        type: `/problems/${client.type}`, title: client.title, status: client.status, requestId,
       });
       return;
     }

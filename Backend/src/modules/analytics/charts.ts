@@ -106,14 +106,16 @@ export const CHART_META: ChartMeta[] = [
     unit: 'count',
     // Drawn as a waterfall (Chart.tsx WATERFALL_CHARTS) since 7 Oct 2026.
     notes: [
-      'Each month: what was still open when it began (stacked by how long it had '
-      + 'been waiting), plus what was raised, minus what became a PO. Where the '
-      + 'last step ends is what the next month brings forward.',
-      'Brought forward is a STOCK, not a flow: a requisition waiting three months '
+      'Each month: what was outstanding when it began (stacked by how long it had '
+      + 'been waiting) with what was newly raised on top, then what became a PO. '
+      + 'Where the last step ends is what is outstanding at the next month\'s start.',
+      'Outstanding is a STOCK, not a flow: a requisition waiting three months '
       + 'is counted in all three, so those bars must not be added up.',
-      'Deleted requisitions are left out of every figure, so nothing is shown as '
-      + 'cancelled. Under a Year filter only requisitions raised that year are '
-      + 'counted, so the first month brings forward nothing from the year before.',
+      'Deleted requisitions are left out of every figure. A requisition whose purchase '
+      + 'order was deleted (status PO-Deleted) leaves the stock as Cancelled, in the month '
+      + 'it was raised - SAP gives no deletion date. Under a Year filter only requisitions '
+      + 'raised that year are counted, so the first month brings forward nothing from the '
+      + 'year before.',
     ],
   },
   {
@@ -157,10 +159,22 @@ export const CHART_META: ChartMeta[] = [
   },
   {
     chartId: 'pending_pr_by_pic',
-    title: 'PRs pending approval by approver',
+    title: 'PR lines pending approval by approver',
     tab: 'approvals',
-    grain: 'pr_release',
+    grain: 'pr_item',
     unit: 'count',
+    notes: ['Each pending PR line once, at the approver its first open release step waits on'],
+  },
+  {
+    chartId: 'pending_po_by_pic',
+    title: 'PO lines pending approval by approver',
+    tab: 'approvals',
+    grain: 'po_line',
+    unit: 'count',
+    notes: [
+      'Each pending PO line once, at the approver its PO\'s first open SAP release step waits on',
+      'Coupa has no PO approval queue (its POs are issued after the requisition is approved), so every PO approval waits in SAP; "Coupa → SAP" marks POs created in Coupa and integrated to SAP',
+    ],
   },
   {
     chartId: 'wbs_by_plant',
@@ -186,7 +200,7 @@ export const CHART_META: ChartMeta[] = [
   { chartId: 'aging_severity_by_stage',   title: 'Aging severity by open stage — item count in age bands', tab: 'openitems', grain: 'pr_item', unit: 'count' },
   {
     chartId: 'open_backlog_by_month',
-    title: 'Open requisitions by month raised — and how many passed 150 days',
+    title: 'Open requisitions by month raised — against the PR items raised that month',
     tab: 'openitems',
     grain: 'pr_item',
     unit: 'count',
@@ -194,12 +208,16 @@ export const CHART_META: ChartMeta[] = [
       'Requisitions with NO purchase order: not approved, or approved and not ordered. A requisition that reached an order has left this population by definition, in both series.',
       'Grouped by the month the requisition was RAISED, so a tall recent bar is new demand and a tall old bar is demand still unmet',
       'Not a reconstruction of the backlog as it stood in each month',
-      'The second series is nearly implied by the first: age is measured from the raise date, so every month older than the threshold is entirely past it and every recent month is entirely inside it. Read it as a marker for where the line falls, not as a second measurement.',
+      'PR items raised: every requisition item raised in that month, open or not (deleted excluded) - so each pair reads as "raised that month, and how many of those are still open"',
     ],
   },
   { chartId: 'pr_approval_by_priority',  title: 'PR approval by priority',          tab: 'pr',        grain: 'pr_item', unit: 'days' },
   { chartId: 'pr_by_plant',              title: 'PR items by plant',                tab: 'pr',        grain: 'pr_item', unit: 'count' },
   { chartId: 'pr_approval_distribution', title: 'PR approval distribution',         tab: 'pr',        grain: 'pr_item', unit: 'count' },
+  { chartId: 'pr_plan_vs_gr', title: 'GR against the PR delivery plan', tab: 'pr', grain: 'po_line', unit: 'count',
+    notes: ['Received PO lines of a requisition, by how late the goods receipt was against the delivery date on the PR',
+      'SAP copies the PR release date into the delivery date unless the requester sets one - only a few percent of PR items carry their own - so "late" here mostly means received after the PR was released; read with that in mind',
+      'PR date to GR is the E2E column of the Detail table and the End-to-end card on Delivery'] },
   { chartId: 'monthly_pr_no_po',         title: 'Monthly PR with no PO',            tab: 'pr',        grain: 'pr_item', unit: 'count' },
   { chartId: 'items_by_category',        title: 'Item Category by Amount Spend',    tab: 'pr',        grain: 'po_line', unit: 'usd', notes: ['Committed net order value, highest spend first', 'Spend category from the business mapping file — the same dimension the Executive Summary uses', 'STO and deleted lines excluded'] },
   { chartId: 'sourcing_by_priority',     title: 'Sourcing lead time by priority',   tab: 'po',        grain: 'po_line', unit: 'days', notes: ['STO lines excluded'] },
@@ -235,6 +253,7 @@ export const CHART_META: ChartMeta[] = [
   { chartId: 'po_bracket_value',      title: 'Bracket PO — Value of PO',   tab: 'po', grain: 'po_line', unit: 'idr', notes: ['Bracketed on the PO DOCUMENT total', 'IDR document-currency lines only', 'JT = juta / million IDR', 'Bars are billions of IDR; the drill opens the lines'] },
   { chartId: 'po_bracket_count',      title: 'Bracket PO — # of PO',       tab: 'po', grain: 'po_line', unit: 'count', notes: ['Bracketed on the PO DOCUMENT total', 'IDR document-currency lines only', 'Counts documents — the drill opens their lines'] },
   { chartId: 'po_issued_by',          title: 'PO Issued By',               tab: 'po', grain: 'po_line', unit: 'count', notes: ['HO vs site UNIT, from the purchasing-group master', 'Counts documents — the drill opens their lines'] },
+  { chartId: 'po_by_creator',         title: '# of PO per Purchasing PIC',  tab: 'po', grain: 'po_line', unit: 'count', notes: ['PIC = the SAP user who created the PO, named from the SAP Users list', 'Documents - a PO counts once however many lines it has; the drill opens its lines', 'Top 25; STO and deleted lines excluded'] },
   { chartId: 'po_items_by_pgrp',      title: '# of PO Item Per PIC',       tab: 'po', grain: 'po_line', unit: 'count', notes: ['PIC = the buyer desk (SAP purchasing group)', 'STO and deleted lines excluded'] },
   { chartId: 'po_count_by_category',  title: '# of PO Per Spend Category', tab: 'po', grain: 'po_line', unit: 'count', notes: ['Line items and distinct documents side by side', 'STO and deleted lines excluded', 'Spend category — the same dimension the Executive Summary uses'] },
 ];

@@ -39,9 +39,35 @@ export const RULE_DEFAULTS: RuleSnapshot = {
   // restores the old full-replace load, where every upload must carry all five
   // exports and is the whole dataset on its own.
   'ingest.merge_enabled': true,
+  // Partial loads (5 Nov 2026): a bad ROW is set aside and filed to failed,
+  // and the rest of its file still loads; a file is set aside whole only when
+  // none of it is usable (empty, no template, a required column missing).
+  // Needs merging, which carries a set-aside feed forward. false restores
+  // all-or-nothing: any blocker fails the whole run.
+  'ingest.partial_load': true,
   // Deleted PRs and PO lines (and the orders of a deleted PR) are left out of
   // every fact at load time (7 Oct 2026). false keeps them, flagged, as before.
   'exclusions.deleted_docs': true,
+  // PO numbers containing any of these texts are left out (10 Dec 2026):
+  // temporary placeholder orders (SCPOTEMP...). Matched case-insensitively.
+  'exclusions.po_no_contains': ['POTEMP'],
+  // The Project segment of the All / Procurement / Project switch (10 Dec
+  // 2026): these purchasing organisations. Read in SQL (segment.ts).
+  'segments.project_purch_orgs': ['PRO2', 'PRO3'],
+  // Days after the PO delivery date a receipt still counts as on time (10 Dec
+  // 2026, feedback 09 Dec). The vendor pages used 7, the on-time KPI 0; one
+  // rule now sets both.
+  'delivery.late_tolerance_days': 7,
+  // PR follow-up (11 Dec 2026): email the PR creator when the procurement team
+  // sets Need Info or On hold. Needs the email in the SAP Users file.
+  'notify.pr_followup_emails': true,
+  // Vendor delivery reminders (11 Dec 2026). OFF until the procurement team is
+  // ready; Admin -> Notifications previews what would be sent.
+  'notify.vendor_reminder_enabled': false,
+  'notify.vendor_reminder_days': 7,
+  'notify.vendor_reminder_hour': 7,
+  'notify.vendor_reminder_max_per_run': 300,
+  'notify.vendor_reminder_max_data_age_days': 2,
   // Coupa poller (TECH_04 §3.4). Credentials are env-only, never here.
   'coupa.sync_enabled': false,
   'coupa.sync_interval_minutes': 10,
@@ -91,7 +117,7 @@ export async function setRule(
   note: string | null,
   userId: string | null,
 ): Promise<void> {
-  if (!(ruleKey in RULE_DEFAULTS)) {
+  if (!Object.hasOwn(RULE_DEFAULTS, ruleKey)) {
     throw new Error(`unknown rule key: ${ruleKey}`);
   }
   await query(

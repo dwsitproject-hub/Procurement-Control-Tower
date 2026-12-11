@@ -12,10 +12,20 @@
  */
 
 import { AGE_BANDS as SHARED_AGE_BANDS, ageBandPredicateSql } from '@pct/rules';
+import { parseSegment, segmentSql } from './segment.js';
 import { query, queryOne } from '../../db/client.js';
+import { memo } from './cache.js';
 import {
   DETAIL_SCOPE_COLUMNS, mintScopedQuery, scopeSql, type ScopeEntry,
 } from '../authz/scope.js';
+
+/**
+ * A free-text search as an ILIKE argument: % _ and the escape character are
+ * matched literally, and the term is capped (security review SEC-S-38).
+ */
+function likeArg(term: string): string {
+  return `%${term.slice(0, 100).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
 
 export interface DetailColumn {
   key: string;
@@ -27,7 +37,10 @@ export interface DetailColumn {
   sql: string;
   /** Read from Coupa's live store through COUPA_JOIN, not from the view. */
   coupa?: boolean;
-  type: 'string' | 'int' | 'number' | 'money' | 'date' | 'enum' | 'pct';
+  /** `sql` is an expression over `d` (a correlated lookup), not a view column. */
+  expr?: boolean;
+  /** `price`: a per-unit amount (27 Nov 2026), shown to two decimals, never compacted. */
+  type: 'string' | 'int' | 'number' | 'money' | 'price' | 'date' | 'enum' | 'pct';
   currency?: string;
   /** Shown by default; the rest are available in the column chooser. */
   default: boolean;
@@ -39,12 +52,27 @@ export interface DetailColumn {
  * columns v2 can supply because it converts server-side.
  */
 export const DETAIL_COLUMNS: DetailColumn[] = [
-  { key: 'prNo',            label: 'PR No',                  sql: 'pr_no',               type: 'string', default: true,  sortable: true },
-  { key: 'prItem',          label: 'Item',                   sql: 'pr_item',             type: 'int',    default: true,  sortable: true },
+  // A PO line whose requisition is not in the PR export shows the PR the PO
+  // List names (052, 10 Dec 2026) instead of a blank; its ⛓ flag says the PR
+  // itself is not loaded.
+  {
+    key: 'prNo', label: 'PR No', expr: true, type: 'string', default: true, sortable: true,
+    sql: `COALESCE(d.pr_no, (SELECT _r.pr_ref_no FROM core.fact_po_line _r WHERE _r.dataset_version_id = d.dataset_version_id AND _r.po_no = d.po_no AND _r.po_item = d.po_item))`,
+  },
+  {
+    key: 'prItem', label: 'Item', expr: true, type: 'int', default: true, sortable: true,
+    sql: `COALESCE(d.pr_item, (SELECT _r.pr_ref_item FROM core.fact_po_line _r WHERE _r.dataset_version_id = d.dataset_version_id AND _r.po_no = d.po_no AND _r.po_item = d.po_item))`,
+  },
   { key: 'descr',           label: 'Desc',                   sql: 'descr',               type: 'string', default: true,  sortable: true },
   { key: 'company',         label: 'Company',                sql: 'company',             type: 'string', default: false, sortable: true },
   { key: 'companyFull',     label: 'Company Description',    sql: 'company_full',        type: 'string', default: false, sortable: true },
-  { key: 'plant',           label: 'Plant',                  sql: 'plant',               type: 'string', default: true,  sortable: true },
+  // "CODE — Name" (26 Nov 2026: the plant name beside the code everywhere; the
+  // names come from the Data Hub plant master, dhm/plant.ts). Sorted by it, so
+  // it still orders by code first.
+  {
+    key: 'plant', label: 'Plant', expr: true, type: 'string', default: true, sortable: true,
+    sql: `(d.plant || CASE WHEN COALESCE(d.plant_name, '') NOT IN ('', d.plant) THEN ' — ' || d.plant_name ELSE '' END)`,
+  },
   { key: 'plantName',       label: 'Plant Name',             sql: 'plant_name',          type: 'string', default: false, sortable: true },
   { key: 'prQty',           label: 'PR Qty',                 sql: 'pr_qty',              type: 'number', default: true,  sortable: true },
   { key: 'uom',             label: 'UoM',                    sql: 'uom',                 type: 'string', default: false, sortable: true },
@@ -69,12 +97,35 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'sourcingAgingDays', label: 'Sourcing Aging(d)',    sql: 'sourcing_aging_days', type: 'int',    default: false, sortable: true },
   { key: 'poNo',            label: 'PO No',                  sql: 'po_no',               type: 'string', default: true,  sortable: true },
   { key: 'poItem',          label: 'PO Item',                sql: 'po_item',             type: 'int',    default: false, sortable: true },
-  { key: 'poSplit',         label: 'PO Split',               sql: 'po_split',            type: 'string', default: false, sortable: false },
+  { key: 'poSplit',         label: 'PO Split',               sql: 'po_split',            type: 'string', default: false, sortable: true },
   { key: 'poMatDesc',       label: 'PO Mat Desc',            sql: 'po_mat_desc',         type: 'string', default: false, sortable: true },
   { key: 'poQty',           label: 'PO Qty',                 sql: 'po_qty',              type: 'number', default: false, sortable: true },
   { key: 'poUom',           label: 'PO UoM',                 sql: 'po_uom',              type: 'string', default: false, sortable: true },
   { key: 'orderPriceUnit',  label: 'Order Price Unit',       sql: 'order_price_unit',    type: 'string', default: false, sortable: true },
   { key: 'priceUnit',       label: 'Price Unit',             sql: 'price_unit',          type: 'int',    default: false, sortable: true },
+  // Prices (27 Nov 2026). Net Price is SAP's, per Price Unit of the ORDER
+  // PRICE unit - which is not always the order unit (a PO ordered in KG and
+  // priced per MT): on the 25 Sep data 84 of 45,165 lines disagree with
+  // value / quantity. Unit Price is therefore PO Value / PO Qty: the price of
+  // ONE PO UoM, the unit the PO Qty column shows, in the PO's currency. Unit
+  // Price IDR is the same in rupiah (the line's IDR value). PR Valuation
+  // Price is the requisition's estimate.
+  {
+    key: 'netPrice', label: 'Net Price', expr: true, type: 'price', default: false, sortable: true,
+    sql: `(SELECT _u.net_price FROM core.fact_po_line _u WHERE _u.dataset_version_id = d.dataset_version_id AND _u.po_no = d.po_no AND _u.po_item = d.po_item)`,
+  },
+  {
+    key: 'unitPrice', label: 'Unit Price', expr: true, type: 'price', default: false, sortable: true,
+    sql: `(SELECT _u.net_order_value / NULLIF(_u.order_qty, 0) FROM core.fact_po_line _u WHERE _u.dataset_version_id = d.dataset_version_id AND _u.po_no = d.po_no AND _u.po_item = d.po_item)`,
+  },
+  {
+    key: 'unitPriceIdr', label: 'Unit Price IDR', expr: true, type: 'price', currency: 'IDR', default: false, sortable: true,
+    sql: `(SELECT _u.net_order_value_idr / NULLIF(_u.order_qty, 0) FROM core.fact_po_line _u WHERE _u.dataset_version_id = d.dataset_version_id AND _u.po_no = d.po_no AND _u.po_item = d.po_item)`,
+  },
+  {
+    key: 'prValuationPrice', label: 'PR Valuation Price', expr: true, type: 'price', default: false, sortable: true,
+    sql: `(SELECT _v.valuation_price FROM core.fact_pr_item _v WHERE _v.dataset_version_id = d.dataset_version_id AND _v.pr_no = d.pr_no AND _v.pr_item = d.pr_item)`,
+  },
   { key: 'poDate',          label: 'PO Date',                sql: 'po_date',             type: 'date',   default: true,  sortable: true },
   { key: 'poFull',          label: 'PO Final Approved Date', sql: 'po_full',             type: 'date',   default: false, sortable: true },
   { key: 'vendorCode',      label: 'Vendor Code',            sql: 'vendor_code',         type: 'string', default: false, sortable: true },
@@ -91,7 +142,20 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'delivDays',       label: 'Deliv(d)',               sql: 'deliv_days',          type: 'int',    default: false, sortable: true },
   { key: 'srcDays',         label: 'Src(d)',                 sql: 'src_days',            type: 'int',    default: false, sortable: true },
   { key: 'delvsgrDays',     label: 'DelvsGR(d)',             sql: 'delvsgr_days',        type: 'int',    default: false, sortable: true },
-  { key: 'e2eDays',         label: 'E2E(d)',                 sql: 'e2e_days',            type: 'int',    default: false, sortable: true },
+  // PR request date -> GR (the existing end-to-end), named for what it is.
+  { key: 'e2eDays',         label: 'E2E: PR Date → GR (d)',  sql: 'e2e_days',            type: 'int',    default: false, sortable: true },
+  // The PR's own delivery plan against the receipt (10 Dec 2026, feedback 09
+  // Dec). SAP copies the release date into it unless the requester sets one:
+  // on the 25 Sep data only 3% of PR items carry a date of their own, so a
+  // positive figure is mostly "received after the PR was released".
+  {
+    key: 'prDeliveryDate', label: 'PR Delivery Date', expr: true, type: 'date', default: false, sortable: true,
+    sql: `(SELECT _pd.deliv_date_raw FROM core.fact_pr_item _pd WHERE _pd.dataset_version_id = d.dataset_version_id AND _pd.pr_no = d.pr_no AND _pd.pr_item = d.pr_item)`,
+  },
+  {
+    key: 'grVsPrDeliveryDays', label: 'GR vs PR Delivery (d)', expr: true, type: 'int', default: false, sortable: true,
+    sql: `(d.gr_date - (SELECT _pd.deliv_date_raw FROM core.fact_pr_item _pd WHERE _pd.dataset_version_id = d.dataset_version_id AND _pd.pr_no = d.pr_no AND _pd.pr_item = d.pr_item))`,
+  },
   { key: 'wbs',             label: 'WBS',                    sql: 'wbs',                 type: 'string', default: false, sortable: true },
   // v2 additions: it converts server-side, so the value columns can be shown.
   { key: 'currencyCode',    label: 'Ccy',                    sql: 'currency_code',       type: 'string', default: false, sortable: true },
@@ -105,9 +169,29 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   // would read as rupiah.
   { key: 'poValueIdr',      label: 'PO Value IDR',           sql: 'po_value_idr',        type: 'money',  currency: 'IDR', default: false, sortable: true },
   { key: 'prValueIdr',      label: 'PR Value IDR',           sql: 'pr_value_idr',        type: 'money',  currency: 'IDR', default: false, sortable: true },
-  { key: 'purchOrg',        label: 'Purch Org',              sql: 'purch_org',           type: 'string', default: false, sortable: true },
+  // Shown by default since 19 Nov 2026 (requested), labelled like the drill's.
+  { key: 'purchOrg',        label: 'Purchasing Organization', sql: 'purch_org',          type: 'string', default: true,  sortable: true },
   { key: 'purchGroup',      label: 'Purch Grp',              sql: 'purch_group',         type: 'string', default: false, sortable: true },
   { key: 'requisitioner',   label: 'Requisitioner',          sql: 'requisitioner',       type: 'string', default: false, sortable: true },
+  // Who keyed the documents (10 Dec 2026, feedback 03 Dec): the SAP user, and
+  // the name from the SAP Users list where it is known.
+  // The procurement team's follow-up on the PR (11 Dec 2026): live, not versioned.
+  {
+    key: 'prFollowup', label: 'PR Follow-up', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT CASE _fu.status WHEN 'need_info' THEN 'Need Info' WHEN 'on_hold' THEN 'On hold' WHEN 'proceed' THEN 'Proceed' END FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no)`,
+  },
+  {
+    key: 'prBlanket', label: 'Blanket PR', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT CASE WHEN _fu.blanket THEN 'Blanket' END FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no)`,
+  },
+  {
+    key: 'prCreatedBy', label: 'PR Created By', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT (_c.created_by || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su WHERE _su.user_id = _c.created_by), ''), '')) FROM core.fact_pr_item _c WHERE _c.dataset_version_id = d.dataset_version_id AND _c.pr_no = d.pr_no AND _c.pr_item = d.pr_item)`,
+  },
+  {
+    key: 'poCreatedBy', label: 'PO Created By', expr: true, type: 'string', default: false, sortable: true,
+    sql: `(SELECT (_c.created_by || COALESCE(' — ' || NULLIF((SELECT max(_su.display_name) FROM core.dim_sap_user _su WHERE _su.user_id = _c.created_by), ''), '')) FROM core.fact_po_line _c WHERE _c.dataset_version_id = d.dataset_version_id AND _c.po_no = d.po_no AND _c.po_item = d.po_item)`,
+  },
   // 028. The age of the row in the stage it is in — a PR still waiting ages on
   // the requisition, one that reached an order ages on the order. Added so the
   // Open Items stage cards' age figures can filter this table.
@@ -132,6 +216,18 @@ export const DETAIL_COLUMNS: DetailColumn[] = [
   { key: 'coupaAwarded',    label: 'Coupa Awarded Supplier', sql: 'cp.awarded',          coupa: true, type: 'string', default: false, sortable: true },
   { key: 'coupaInvoiceNo',  label: 'Coupa Invoice No',       sql: 'cp.invoice_nos',      coupa: true, type: 'string', default: false, sortable: true },
   { key: 'coupaInvoiceStatus', label: 'Coupa Invoice Status', sql: 'cp.invoice_status',  coupa: true, type: 'string', default: false, sortable: true },
+  // SAP down payments on the line's PO (26 Nov 2026, the Open Items "PO not
+  // delivered - paid / DP" card): the DP amounts paid (positive rows, IDR) and
+  // the first DP's posting date, from the current version's DP snapshot (051).
+  // PO-level figures, repeated on each of the PO's lines.
+  {
+    key: 'dpAmount', label: 'DP Amount', expr: true, type: 'money', currency: 'IDR', default: false, sortable: true,
+    sql: `(SELECT sum(_dp.amount) FILTER (WHERE _dp.amount > 0) FROM ops.v_sap_dp_line _dp WHERE _dp.po_no = d.po_no)`,
+  },
+  {
+    key: 'dpDate', label: 'DP Date', expr: true, type: 'date', default: false, sortable: true,
+    sql: `(SELECT min(_dp.posting_date) FILTER (WHERE _dp.amount > 0) FROM ops.v_sap_dp_line _dp WHERE _dp.po_no = d.po_no)`,
+  },
 ];
 
 /**
@@ -197,12 +293,108 @@ const COUPA_JOIN = `
   ) cp ON true`;
 
 /** A column's SELECT/ORDER expression: the view's column, or the Coupa lookup's. */
-const colExpr = (c: DetailColumn): string => (c.coupa ? c.sql : `d.${c.sql}`);
+const colExpr = (c: DetailColumn): string => (c.coupa || c.expr ? c.sql : `d.${c.sql}`);
+
+/**
+ * Every Detail column on any PR / PO line table (27 Nov 2026: "every detail
+ * table, on a page or a floating page, can show all the Detail columns").
+ *
+ * Inside another table a Detail column is keyed `dt_<key>`, so it cannot
+ * collide with that table's own columns. The values come from the row's
+ * Detail row - for a PR item its first PO line, for a PO line its first PR
+ * item, the order the Detail table lists them - so they read as in the
+ * Detail tab.
+ */
+export const DETAIL_COL_PREFIX = 'dt_';
+
+export type DetailCatalogColumn = Omit<DetailColumn, 'sql' | 'expr'>;
+
+/** The catalog, prefixed, without SQL. */
+export function detailCatalog(): DetailCatalogColumn[] {
+  return DETAIL_COLUMNS.map(({ sql: _s, expr: _e, ...c }) => ({ ...c, key: DETAIL_COL_PREFIX + c.key }));
+}
+
+/**
+ * The chosen Detail columns as a LEFT JOIN LATERAL `dx` (one row per outer
+ * row) and its select list. `match` ties `d` (core.v_detail) to the outer row;
+ * unknown keys are ignored. Null when none is chosen.
+ */
+export function detailLateral(
+  keys: readonly string[],
+  match: { where: string; order: string },
+): { join: string; select: string; columns: DetailCatalogColumn[] } | null {
+  const seen = new Set<string>();
+  const cols = keys
+    .filter((k) => k.startsWith(DETAIL_COL_PREFIX))
+    .map((k) => DETAIL_COLUMNS.find((c) => c.key === k.slice(DETAIL_COL_PREFIX.length)))
+    .filter((c): c is DetailColumn => c !== undefined && !seen.has(c.key) && (seen.add(c.key), true));
+  if (cols.length === 0) return null;
+  const coupa = cols.some((c) => c.coupa);
+  const join = `LEFT JOIN LATERAL (
+      SELECT ${cols.map((c) => `${colExpr(c)} AS "${DETAIL_COL_PREFIX}${c.key}"`).join(', ')}
+        FROM core.v_detail d ${coupa ? COUPA_JOIN : ''}
+       WHERE ${match.where}
+       ORDER BY ${match.order} LIMIT 1) dx ON true`;
+  return {
+    join,
+    select: cols.map((c) => `dx."${DETAIL_COL_PREFIX}${c.key}"`).join(', '),
+    columns: cols.map(({ sql: _s, expr: _e, ...c }) => ({ ...c, key: DETAIL_COL_PREFIX + c.key })),
+  };
+}
+
+/** How a PR item / PO line finds its Detail row. */
+export function detailMatch(grain: 'pr_item' | 'po_line', outer: string): { where: string; order: string } {
+  return grain === 'pr_item'
+    ? {
+      where: `d.dataset_version_id = ${outer}.dataset_version_id AND d.pr_no = ${outer}.pr_no AND d.pr_item = ${outer}.pr_item`,
+      order: 'd.po_no NULLS LAST, d.po_item',
+    }
+    : {
+      where: `d.dataset_version_id = ${outer}.dataset_version_id AND d.po_no = ${outer}.po_no AND d.po_item = ${outer}.po_item`,
+      order: 'd.pr_no NULLS LAST, d.pr_item',
+    };
+}
+
+/**
+ * Detail columns for rows another table already holds (the entity popups'
+ * PO lists, 27 Nov 2026): keyed "poNo|poItem" or "prNo|prItem". The reader's
+ * data scope applies, as on the Detail tab.
+ */
+export async function detailLookup(
+  versionId: number,
+  scope: readonly ScopeEntry[],
+  grain: 'pr_item' | 'po_line',
+  keys: ReadonlyArray<readonly [string, number]>,
+  colKeys: readonly string[],
+): Promise<{ columns: DetailCatalogColumn[]; rows: Record<string, Record<string, unknown>> }> {
+  const w = buildDetailWhere(versionId, scope, {});
+  const params = [...w.params];
+  params.push(keys.map((k) => k[0]));
+  const a = `$${params.length}`;
+  params.push(keys.map((k) => k[1]));
+  const b = `$${params.length}`;
+  const m = grain === 'pr_item'
+    ? { where: `${w.sql} AND d.pr_no = k.a AND d.pr_item = k.b`, order: 'd.po_no NULLS LAST, d.po_item' }
+    : { where: `${w.sql} AND d.po_no = k.a AND d.po_item = k.b`, order: 'd.pr_no NULLS LAST, d.pr_item' };
+  const lat = detailLateral(colKeys, m);
+  if (lat === null || keys.length === 0) return { columns: lat?.columns ?? [], rows: {} };
+  const r = await query<Record<string, unknown>>(
+    `SELECT k.a || '|' || k.b AS "_k", ${lat.select}
+       FROM unnest(${a}::text[], ${b}::int[]) AS k(a, b) ${lat.join}`,
+    params,
+  );
+  const rows: Record<string, Record<string, unknown>> = {};
+  for (const x of r) {
+    const { _k, ...rest } = x;
+    rows[String(_k)] = rest;
+  }
+  return { columns: lat.columns, rows };
+}
 
 const COLUMN_BY_KEY = new Map(DETAIL_COLUMNS.map((c) => [c.key, c]));
 
 /** Free-text search hits these columns only, so the index stays predictable. */
-const SEARCH_COLUMNS = ['pr_no', 'po_no', 'descr', 'po_mat_desc', 'supplier', 'vendor_code', 'plant', 'wbs'];
+const SEARCH_COLUMNS = ['pr_no', 'po_no', 'descr', 'po_mat_desc', 'supplier', 'vendor_code', 'plant', 'plant_name', 'wbs'];
 
 export interface DetailFilters {
   status?: string[];
@@ -220,6 +412,12 @@ export interface DetailFilters {
   /** The requisition's / the order's SAP document type (037). */
   prDocType?: string[];
   poDocType?: string[];
+  /**
+   * Open Items stages (19 Oct 2026): open statuses and/or the after-delivery
+   * states 'deliveredNotInvoiced' / 'invoicedNotPaid', OR'd - the backlog
+   * table's Stages filter, so a click opens the rows it counted.
+   */
+  oiStage?: string[];
   search?: string;
   /**
    * One of the four age bands, or 'past-sla' for everything beyond the first.
@@ -238,6 +436,19 @@ export interface DetailFilters {
    * more.
    */
   moneyState?: string;
+  /**
+   * 'paid' | 'unpaid' (19 Nov 2026): whether the line's SAP PO has a payment
+   * recorded in Coupa (ops.v_coupa_paid_sap_po) or, since 25 Nov 2026, a down
+   * payment in SAP (ops.v_sap_dp_line). The Open Items "PO not delivered" cards
+   * split on it. Whitelisted like moneyState.
+   */
+  paidState?: string;
+  /** All / Procurement / Project (segment.ts, 10 Dec 2026). */
+  segment?: string;
+  /** PR follow-up status: need_info, on_hold, proceed, none (11 Dec 2026). */
+  followup?: string[];
+  /** 'yes' = blanket PRs only, 'no' = the rest (11 Dec 2026). */
+  blanket?: string;
   excludeSto?: boolean;
   includeDeleted?: boolean;
   onlyOpen?: boolean;
@@ -254,7 +465,7 @@ export interface DetailFilters {
  */
 export const DETAIL_QUERY_PARAMS = [
   'status', 'matCat', 'spendCategory', 'matGroup', 'plant', 'company', 'purchOrg', 'purchGroup',
-  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'q', 'ageBand', 'moneyState', 'excludeSto', 'includeDeleted', 'onlyOpen',
+  'priority', 'monthKey', 'year', 'prDocType', 'poDocType', 'oiStage', 'q', 'ageBand', 'moneyState', 'paidState', 'segment', 'followup', 'blanket', 'excludeSto', 'includeDeleted', 'onlyOpen',
   'onlyDirectPo', 'onlyReleaseExempt', 'sort', 'dir',
 ] as const;
 
@@ -302,15 +513,35 @@ const DELIVERED_NOT_INVOICED =
  *   Invoicing and Payment page rather than quietly counting more.
  *
  * 'voided' and 'draft' are excluded because neither is a debt.
+ *
+ * Written as an UNCORRELATED row IN (19 Oct 2026), not a correlated EXISTS:
+ * the same rows, but Postgres builds the set once and hashes it. Under the
+ * Open Items Stages filter this predicate is OR'd with a status test, and an
+ * OR'd correlated EXISTS ran once per row - 11.5 s for one category against
+ * well under one. The NULL guards keep IN from answering NULL where EXISTS
+ * answered false.
  */
-const INVOICED_NOT_PAID = `EXISTS (
-  SELECT 1 FROM ops.coupa_invoice_line il
+const INVOICED_NOT_PAID = `(d.po_no, d.po_item) IN (
+  SELECT cpl.sap_po_no, cpl.sap_po_item FROM ops.coupa_invoice_line il
     JOIN ops.coupa_po_line cpl ON cpl.order_line_id = il.order_line_id
     JOIN ops.v_coupa_invoice i ON i.id = il.invoice_id
-   WHERE cpl.sap_po_no = d.po_no AND cpl.sap_po_item = d.po_item
+   WHERE cpl.sap_po_no IS NOT NULL AND cpl.sap_po_item IS NOT NULL
      AND NOT i.paid AND i.status NOT IN ('voided', 'draft'))`;
 
 /** Exported so the Open Items cards count exactly what the table will show. */
+/**
+ * paidState's whitelist: the SAP PO has (not) a Coupa payment or an SAP down
+ * payment. A DP counts when money was advanced (a positive DP row), whether
+ * still outstanding or since settled; a Coupa invoice that is an SAP DP keyed
+ * into Coupa is already left out of the Coupa side (051), so nothing counts twice.
+ */
+const HAS_PAYMENT = `(EXISTS (SELECT 1 FROM ops.v_coupa_paid_sap_po pp WHERE pp.po_no = d.po_no)
+   OR EXISTS (SELECT 1 FROM ops.v_sap_dp_line dp WHERE dp.po_no = d.po_no AND dp.amount > 0))`;
+export const PAID_STATE_SQL: Record<string, string> = {
+  paid: HAS_PAYMENT,
+  unpaid: `NOT ${HAS_PAYMENT}`,
+};
+
 export const MONEY_STATE_SQL: Record<string, string> = {
   deliveredNotInvoiced: DELIVERED_NOT_INVOICED,
   invoicedNotPaid: INVOICED_NOT_PAID,
@@ -376,9 +607,14 @@ export function parseDetailQuery(q: Record<string, unknown>): {
     year: list('year')?.filter((y) => /^\d{4}$/.test(y)),
     prDocType: list('prDocType'),
     poDocType: list('poDocType'),
+    oiStage: list('oiStage'),
     search: q['q'] === undefined ? undefined : String(q['q']),
     ageBand: q['ageBand'] === undefined ? undefined : String(q['ageBand']),
     moneyState: q['moneyState'] === undefined ? undefined : String(q['moneyState']),
+    paidState: q['paidState'] === undefined ? undefined : String(q['paidState']),
+    segment: q['segment'] === undefined ? undefined : String(q['segment']),
+    followup: list('followup'),
+    blanket: q['blanket'] === undefined ? undefined : String(q['blanket']),
     excludeSto: flag('excludeSto'),
     includeDeleted: flag('includeDeleted'),
     onlyOpen: flag('onlyOpen'),
@@ -419,6 +655,7 @@ export function describeDetailFilters(
     ['year', 'Year'],
     ['prDocType', 'PR Type'],
     ['poDocType', 'PO Type'],
+    ['oiStage', 'Stage'],
   ];
   for (const [key, label] of listLabels) {
     const v = filters[key] as string[] | undefined;
@@ -431,6 +668,8 @@ export function describeDetailFilters(
   if (filters.moneyState === 'deliveredNotInvoiced') {
     out.push(['State', 'delivered, not invoiced']);
   }
+  if (filters.paidState === 'paid') out.push(['Payment', 'paid or DP recorded in Coupa']);
+  if (filters.paidState === 'unpaid') out.push(['Payment', 'no payment or DP in Coupa']);
   if (filters.moneyState === 'invoicedNotPaid') {
     // Named as Coupa's, in the export's own filter list, because the rows came
     // from a store the dataset version does not pin.
@@ -461,7 +700,7 @@ export interface DetailPage {
   rows: Record<string, unknown>[];
   appliedFilters: Record<string, unknown>;
   nextCursor: string | null;
-  facets: Record<string, Array<{ value: string; count: number }>>;
+  facets: Record<string, Array<{ value: string; count: number; label?: string }>>;
 }
 
 /**
@@ -470,11 +709,12 @@ export interface DetailPage {
  * One list rather than two so a facet cannot be offered in the UI without the
  * filter that narrows it, or vice versa.
  */
-const FACETS: { name: keyof DetailFilters & string; col: string }[] = [
+const FACETS: { name: keyof DetailFilters & string; col: string; labelCol?: string }[] = [
   { name: 'status', col: 'status' },
   { name: 'matCat', col: 'mat_cat' },
   { name: 'matGroup', col: 'mat_group' },
-  { name: 'plant', col: 'plant' },
+  // Labelled "CODE — Name" (26 Nov 2026); the value stays the code.
+  { name: 'plant', col: 'plant', labelCol: 'plant_name' },
   { name: 'spendCategory', col: 'spend_category' },
   { name: 'company', col: 'company' },
   { name: 'purchOrg', col: 'purch_org' },
@@ -534,6 +774,23 @@ function buildDetailWhere(
     where.push(`to_char(COALESCE(d.po_date, d.req_date), 'YYYY') = ANY($${params.length})`);
   }
   // prDocType / poDocType are FACETS (above), which applies them.
+  if (filters.oiStage && filters.oiStage.length > 0) {
+    // The open stages, and Completed (GR) since the page follows the filter
+    // bar's All / Open only / Complete (GR) toggle (11 Dec 2026).
+    const STAGES = ['Unapproved PR', 'PR Approved-No PO', 'PO-Not Approved', 'HOLD PO', 'PO-No GR', 'Partially Delivered', 'Delivered'];
+    const statuses = filters.oiStage.filter((x) => STAGES.includes(x));
+    const ors: string[] = [];
+    if (statuses.length > 0) {
+      params.push(statuses);
+      ors.push(`d.status = ANY($${params.length})`);
+    }
+    for (const m of filters.oiStage) {
+      if (MONEY_STATE_SQL[m]) ors.push(`(${MONEY_STATE_SQL[m]})`);
+    }
+    // Only known values are honoured; none known matches nothing rather than
+    // silently widening to every row.
+    where.push(ors.length > 0 ? `(${ors.join(' OR ')})` : 'false');
+  }
 
   // Toggles are NOT omitted for any facet: they narrow the population the
   // reader is looking at rather than one dimension of it, so a facet count
@@ -554,15 +811,87 @@ function buildDetailWhere(
   if (filters.moneyState && MONEY_STATE_SQL[filters.moneyState]) {
     where.push(`(${MONEY_STATE_SQL[filters.moneyState]})`);
   }
+  {
+    const sg = parseSegment(filters.segment);
+    if (sg !== null) where.push(segmentSql('detail', 'd.', sg));
+  }
+  if (filters.followup && filters.followup.length > 0) {
+    const known = filters.followup.filter((x) => ['need_info', 'on_hold', 'proceed'].includes(x));
+    const ors: string[] = [];
+    if (known.length > 0) {
+      params.push(known);
+      ors.push(`EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.status = ANY($${params.length}))`);
+    }
+    if (filters.followup.includes('none')) {
+      ors.push(`NOT EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.status IS NOT NULL)`);
+    }
+    if (ors.length > 0) where.push(`(${ors.join(' OR ')})`);
+  }
+  if (filters.blanket === 'yes') where.push(`EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.blanket)`);
+  if (filters.blanket === 'no') where.push(`NOT EXISTS (SELECT 1 FROM app.pr_followup _fu WHERE _fu.pr_no = d.pr_no AND _fu.blanket)`);
+  if (filters.paidState && PAID_STATE_SQL[filters.paidState]) {
+    where.push(`(${PAID_STATE_SQL[filters.paidState]})`);
+  }
 
   const search = (filters.search ?? '').trim();
   if (search !== '') {
-    params.push(`%${search}%`);
+    params.push(likeArg(search));
     const ph = `$${params.length}`;
-    where.push(`(${SEARCH_COLUMNS.map((c) => `d.${c} ILIKE ${ph}`).join(' OR ')})`);
+    where.push(`(${SEARCH_COLUMNS.map((c) => `d.${c} ILIKE ${ph} ESCAPE '\\'`).join(' OR ')})`);
   }
 
   return { sql: where.join(' AND '), params };
+}
+
+/**
+ * Facets power the filter dropdowns. Each is computed from the same predicate
+ * MINUS its own column - see buildDetailWhere. Before that omission the list
+ * collapsed to whatever was already selected, which made it impossible to pick
+ * a second value in any filter. Four at a time (24 Nov 2026); the result keeps
+ * FACETS' order.
+ */
+async function detailFacets(
+  versionId: number,
+  scope: readonly ScopeEntry[],
+  filters: DetailFilters,
+): Promise<DetailPage['facets']> {
+  const lists = new Array<{ value: string; count: number; label?: string }[]>(FACETS.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < FACETS.length) {
+      const i = next++;
+      const { name, col, labelCol } = FACETS[i]!;
+      const w = buildDetailWhere(versionId, scope, filters, name);
+      const f = await query<{ value: string | null; n: number; label: string | null }>(
+        `SELECT d.${col} AS value, count(*)::int AS n,
+                ${labelCol ? `max(d.${labelCol})` : 'NULL::text'} AS label
+           FROM core.v_detail d WHERE ${w.sql}
+          GROUP BY 1 ORDER BY 2 DESC LIMIT 200`,
+        w.params,
+      );
+      const opts: { value: string; count: number; label?: string }[] = f
+        .filter((x) => x.value !== null)
+        .map((x) => ({
+          value: x.value as string,
+          count: x.n,
+          ...(x.label && x.label !== x.value ? { label: `${x.value} — ${x.label}` } : {}),
+        }));
+      // A value the reader has already selected must appear in the list even
+      // if this dataset no longer offers it - otherwise the only way to clear
+      // it is the "Clear filters" button, and the tick it came from is gone
+      // from the screen while still filtering the rows.
+      const chosen = (filters[name] as string[] | undefined) ?? [];
+      const present = new Set(opts.map((o) => o.value));
+      for (const v of chosen) {
+        if (!present.has(v)) opts.push({ value: v, count: 0 });
+      }
+      lists[i] = opts;
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
+  const facets: DetailPage['facets'] = {};
+  FACETS.forEach(({ name }, i) => { facets[name] = lists[i]!; });
+  return facets;
 }
 
 export async function queryDetail(
@@ -584,11 +913,22 @@ export async function queryDetail(
 ): Promise<DetailPage> {
   const { sql: whereSql, params } = buildDetailWhere(versionId, scope, filters);
 
-  const countRow = await queryOne<{ n: number }>(
-    `SELECT count(*)::int AS n FROM core.v_detail d WHERE ${whereSql}`,
-    params,
-  );
-  const total = countRow?.n ?? 0;
+  /*
+   * Performance pass (24 Nov 2026): the count, the page and the facets used to
+   * run one after another - 11 facet scans of v_detail at ~0.26 s each, 2.7 s
+   * for Open Items' first paint. They now run together, the facets four at a
+   * time, and the count and facets are cached for the version (immutable), the
+   * reader's scope and the filters: paging, sorting and coming back to the page
+   * reuse them. The page of rows itself is always read fresh.
+   */
+  const countP = memo(versionId, ['detail-count', scope, filters], async () =>
+    (await queryOne<{ n: number }>(
+      `SELECT count(*)::int AS n FROM core.v_detail d WHERE ${whereSql}`,
+      params,
+    ))?.n ?? 0);
+  const facetsP = includeFacets
+    ? memo(versionId, ['detail-facets', scope, filters], () => detailFacets(versionId, scope, filters))
+    : Promise.resolve({} as DetailPage['facets']);
 
   // Sort column is looked up in the whitelist, never interpolated from input.
   const sortCol = sort ? COLUMN_BY_KEY.get(sort.key) : undefined;
@@ -614,7 +954,7 @@ export async function queryDetail(
    * Sorting BY a Coupa column has to look up every row to know the order, so
    * that one case still joins first.
    */
-  const rows = await query<Record<string, unknown>>(
+  const rowsP = query<Record<string, unknown>>(
     sortCol?.coupa && sortCol.sortable
       ? `SELECT ${select}, ${flagCols}
            FROM core.v_detail d${coupaJoin}
@@ -629,6 +969,7 @@ export async function queryDetail(
           ORDER BY ${orderBy}`,
     pageParams,
   );
+  const [total, rows, facets] = await Promise.all([countP, rowsP, facetsP]);
 
   const decorated = rows.map((r) => {
     const flags: string[] = [];
@@ -642,37 +983,6 @@ export async function queryDetail(
     for (const k of ['_sto', '_exempt', '_token', '_link', '_direct', '_wbs', '_retro']) delete r[k];
     return { ...r, flags };
   });
-
-  // Facets power the filter dropdowns. Each is computed from the same predicate
-  // MINUS its own column — see buildDetailWhere. Before that omission the list
-  // collapsed to whatever was already selected, which made it impossible to
-  // pick a second value in any filter.
-  const facets: DetailPage['facets'] = {};
-  if (includeFacets) {
-    for (const { name, col } of FACETS) {
-      const w = buildDetailWhere(versionId, scope, filters, name);
-      const f = await query<{ value: string | null; n: number }>(
-        `SELECT d.${col} AS value, count(*)::int AS n
-           FROM core.v_detail d WHERE ${w.sql}
-          GROUP BY 1 ORDER BY 2 DESC LIMIT 200`,
-        w.params,
-      );
-      const opts = f
-        .filter((x) => x.value !== null)
-        .map((x) => ({ value: x.value as string, count: x.n }));
-
-      // A value the reader has already selected must appear in the list even
-      // if this dataset no longer offers it — otherwise the only way to clear
-      // it is the "Clear filters" button, and the tick it came from is gone
-      // from the screen while still filtering the rows.
-      const chosen = (filters[name] as string[] | undefined) ?? [];
-      const present = new Set(opts.map((o) => o.value));
-      for (const v of chosen) {
-        if (!present.has(v)) opts.push({ value: v, count: 0 });
-      }
-      facets[name] = opts;
-    }
-  }
 
   return {
     datasetVersionId: versionId,

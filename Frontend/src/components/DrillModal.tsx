@@ -5,6 +5,8 @@ import { ScrollFrame } from './ScrollFrame';
 import {
   ColumnChooser, SortButton, useColumnLayout, useHeaderDrag, type SortState,
 } from './TableTools';
+import { FloatControls } from './FloatControls';
+import { hubTrack } from '../lib/hub';
 
 /** v1's aging colour rule: > 30 days red, > 14 amber, both bold. */
 function agingStyle(days: number): React.CSSProperties | undefined {
@@ -49,9 +51,25 @@ export function DrillModal({
   const sortQs = sort ? `&sort=${encodeURIComponent(sort.key)}&dir=${sort.dir}` : '';
   // Column choice and order, remembered per grain: a PO-line drill and a GR
   // drill have different columns, and choosing for one must not hide the other's.
-  const layout = useColumnLayout(page ? `drill_layout_${page.grain}` : null, page?.columns ?? null);
+  // Its own columns plus, for PR-item and PO-line drills, every Detail-table
+  // column (27 Nov 2026), hidden until the reader picks them.
+  const allCols = page ? [...page.columns, ...(page.extraColumns ?? [])] : null;
+  const layout = useColumnLayout(
+    page ? `drill_layout_${page.grain}${page.view ? `_${page.view}` : ''}` : null,
+    allCols,
+    page?.columns.map((c) => c.key),
+  );
   const thProps = useHeaderDrag(layout.reorder);
-  const byKey = new Map((page?.columns ?? []).map((c) => [c.key, c]));
+  const byKey = new Map((allCols ?? []).map((c) => [c.key, c]));
+  // The Detail columns on screen are fetched with the rows; a price in the
+  // document currency brings the line's currency along for its tag.
+  const extraShown = layout.visible.filter((k) => k.startsWith('dt_'));
+  const needCcy = extraShown.some((k) => {
+    const c = byKey.get(k);
+    return (c?.type === 'money' || c?.type === 'price') && !c.currency;
+  });
+  const extraKeys = [...new Set([...extraShown, ...(needCcy ? ['dt_currencyCode'] : [])])].sort();
+  const colsQs = extraKeys.length > 0 ? `&cols=${encodeURIComponent(extraKeys.join(','))}` : '';
   const shownCols = layout.visible
     .map((k) => byKey.get(k))
     .filter((c): c is NonNullable<typeof c> => c !== undefined);
@@ -68,7 +86,7 @@ export function DrillModal({
     let cancelled = false;
     setLoading(true);
     api
-      .get<DrillPage>(`/api/v1/drill/${token}?limit=200${sortQs}`)
+      .get<DrillPage>(`/api/v1/drill/${token}?limit=200${sortQs}${colsQs}`)
       .then((d) => {
         if (cancelled) return;
         setPage(d);
@@ -89,7 +107,7 @@ export function DrillModal({
     return () => {
       cancelled = true;
     };
-  }, [token, sortQs]);
+  }, [token, sortQs, colsQs]);
 
   /**
    * Export every row behind this figure.
@@ -121,6 +139,7 @@ export function DrillModal({
         'pct-drill.xlsx',
       );
       const n = r.rows ?? 0;
+      hubTrack('report_exported', { source: 'drill', format: 'xlsx', rows: n });
       setExportNote(
         r.total !== null && r.total > n
           ? `Downloaded ${r.filename} \u2014 ${formatNumber(n)} of ${formatNumber(r.total)} rows. `
@@ -144,7 +163,7 @@ export function DrillModal({
 
   const loadMore = async () => {
     if (!cursor) return;
-    const d = await api.get<DrillPage>(`/api/v1/drill/${token}?limit=200&cursor=${cursor}${sortQs}`);
+    const d = await api.get<DrillPage>(`/api/v1/drill/${token}?limit=200&cursor=${cursor}${sortQs}${colsQs}`);
     setRows((r) => [...r, ...d.rows]);
     setCursor(d.nextCursor);
   };
@@ -161,8 +180,15 @@ export function DrillModal({
         <header>
           <h3 id="drill-title">{'\u{1F50D} '}{label || page?.label}</h3>
           <span className="spacer" />
+          <FloatControls onClose={onClose} />
           {page && !error && page.totalCount > 0 && (
-            <ColumnChooser columns={page.columns} visible={layout.visible} onToggle={layout.toggle} />
+            <ColumnChooser
+              columns={page.columns}
+              more={page.extraColumns}
+              visible={layout.visible}
+              onToggle={layout.toggle}
+              onReset={layout.reset}
+            />
           )}
           {page && !error && page.totalCount > 0 && (
             <button
@@ -216,10 +242,15 @@ export function DrillModal({
           {page && !error && (
             <>
               <p className="count">
-                <strong>{formatNumber(page.totalCount)}</strong> rows
+                <strong>{formatNumber(page.totalCount)}</strong>{page.view === 'by_purch_group' ? ' purchasing groups' : ' rows'}
                 {/* v1's dd-modal header: value totals over the whole population. */}
                 {page.totals?.idrSum !== null && page.totals?.idrSum !== undefined && (
                   <> · Σ {(page.totals.idrSum / 1e9).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} B IDR</>
+                )}
+                {/* Say what the sums are when they are not order value, so a
+                    "still to deliver" header is not read as the PO amount. */}
+                {page.totals?.basis && page.totals.basis !== 'value' && (
+                  <> {page.totals.basis === 'still_to_deliver' ? 'still to deliver' : 'still to invoice'}</>
                 )}
                 {page.totals && page.totals.usdSum !== null && (
                   <> · ≈ ${formatNumber(Math.round(page.totals.usdSum))} USD</>
@@ -278,7 +309,11 @@ export function DrillModal({
                           </td>
                           {shownCols.map((c) => {
                             const v = r[c.key];
-                            const num = ['money', 'int', 'number', 'pct'].includes(c.type);
+                            const num = ['money', 'price', 'int', 'number', 'pct'].includes(c.type);
+                            if (c.type === 'price') {
+                              const ccy = c.currency ?? (r['currencyCode'] ?? r['dt_currencyCode']) as string | undefined;
+                              return <td key={c.key} className="num">{formatCell(v, 'price', ccy)}</td>;
+                            }
                             // v1's status pill, colour-coded per lifecycle state.
                             if (c.key === 'status' && v) {
                               return (
@@ -309,7 +344,7 @@ export function DrillModal({
                                   </td>
                                 );
                               }
-                              const ccy = c.currency ?? String(r['currencyCode'] ?? 'IDR');
+                              const ccy = c.currency ?? String(r['currencyCode'] ?? r['dt_currencyCode'] ?? 'IDR');
                               return (
                                 <td key={c.key} className="num">
                                   {moneyCellText(Number(v))} <span className="dd-ccy">{ccy}</span>
